@@ -24,20 +24,66 @@ export async function calculerTrace(passages: LatLng[]): Promise<LatLng[]> {
   return ligne.map(([lng, lat]) => ({ lat, lng }));
 }
 
-/** Altitudes via Open-Meteo (Copernicus DEM 90 m, monde entier), par lots de 100 points. */
+export const PAS_ALTITUDE = 5; // une altitude demandée tous les 5 points (50 m) : le relief source est à 90 m
+
+/** Indices des points dont on demande l'altitude : un sur `pas`, plus le dernier. */
+export function indicesAltitude(n: number, pas = PAS_ALTITUDE): number[] {
+  const idx: number[] = [];
+  for (let i = 0; i < n; i += pas) idx.push(i);
+  if (n > 0 && idx[idx.length - 1] !== n - 1) idx.push(n - 1);
+  return idx;
+}
+
+/** Interpolation linéaire des altitudes connues (aux `indices`) sur les `n` points. */
+export function interpolerAltitudes(n: number, indices: number[], valeurs: number[]): number[] {
+  const res = new Array<number>(n);
+  for (let k = 0; k < indices.length; k++) {
+    const i0 = indices[k];
+    res[i0] = valeurs[k];
+    const i1 = indices[k + 1];
+    if (i1 === undefined) break;
+    for (let i = i0 + 1; i < i1; i++) {
+      const t = (i - i0) / (i1 - i0);
+      res[i] = valeurs[k] + t * (valeurs[k + 1] - valeurs[k]);
+    }
+  }
+  return res;
+}
+
+const attendre = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Altitudes via Open-Meteo (Copernicus DEM 90 m, monde entier).
+ * Le service gratuit compte chaque point comme un appel (600 par minute) :
+ * on demande un point tous les 50 m, par lots de 100, et on patiente puis réessaie
+ * en cas de refus 429 (limite atteinte).
+ */
 export async function obtenirAltitudes(points: LatLng[], progres?: Progression): Promise<number[]> {
-  const altitudes: number[] = [];
-  for (let i = 0; i < points.length; i += 100) {
-    const lot = points.slice(i, i + 100);
+  const indices = indicesAltitude(points.length);
+  const valeurs: number[] = [];
+  for (let i = 0; i < indices.length; i += 100) {
+    const lot = indices.slice(i, i + 100).map((k) => points[k]);
     const lat = lot.map((p) => p.lat.toFixed(5)).join(',');
     const lng = lot.map((p) => p.lng.toFixed(5)).join(',');
-    const rep = await fetch(`https://api.open-meteo.com/v1/elevation?latitude=${lat}&longitude=${lng}`);
-    if (!rep.ok) throw new Error(`Altitudes indisponibles (${rep.status})`);
+    const url = `https://api.open-meteo.com/v1/elevation?latitude=${lat}&longitude=${lng}`;
+    let rep = await fetch(url);
+    for (let essai = 1; rep.status === 429 && essai <= 3; essai++) {
+      progres?.(`Altitudes : pause d'une minute (limite du service gratuit, essai ${essai}/3)`, 0, 1);
+      await attendre(65_000);
+      rep = await fetch(url);
+    }
+    if (!rep.ok) {
+      throw new Error(
+        rep.status === 429
+          ? 'Altitudes indisponibles : limite du service gratuit atteinte, réessaie dans une heure'
+          : `Altitudes indisponibles (${rep.status})`
+      );
+    }
     const json = await rep.json();
-    altitudes.push(...(json.elevation as number[]));
-    progres?.('Altitudes', Math.min(points.length, i + 100), points.length);
+    valeurs.push(...(json.elevation as number[]));
+    progres?.('Altitudes', Math.min(indices.length, i + 100), indices.length);
   }
-  return altitudes;
+  return interpolerAltitudes(points.length, indices, valeurs);
 }
 
 /**

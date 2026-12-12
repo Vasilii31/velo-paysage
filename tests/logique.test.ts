@@ -4,7 +4,7 @@ import { Annonceur, facteurPente, niveauConseille, vitesse } from '../src/lib/ef
 import { REGLAGES_DEFAUT, normaliser, chargerReglages, sauverReglages } from '../src/lib/reglages';
 import { CalculCadence, lireTrameCSC } from '../src/lib/cadence';
 import { indexA, panoA, penteMoyenneDevant, type PointParcours } from '../src/lib/parcours';
-import { construireParcours, trousDeCouverture } from '../src/lib/preparation';
+import { construireParcours, indicesAltitude, interpolerAltitudes, trousDeCouverture } from '../src/lib/preparation';
 
 const R = REGLAGES_DEFAUT;
 
@@ -167,5 +167,18 @@ describe('préparation', () => {
     expect(p.longueur_m).toBe(200);
     expect(p.points[10].pente).toBeCloseTo(5, 1);
     expect(trousDeCouverture(p)).toEqual([{ de: 50, a: 150 }]);
+  });
+});
+
+describe('altitudes espacées', () => {
+  it('demande un point sur cinq plus le dernier, puis interpole', () => {
+    const idx = indicesAltitude(12, 5);
+    expect(idx).toEqual([0, 5, 10, 11]);
+    const alt = interpolerAltitudes(12, idx, [100, 110, 120, 130]);
+    expect(alt[0]).toBe(100);
+    expect(alt[2]).toBeCloseTo(104);
+    expect(alt[5]).toBe(110);
+    expect(alt[11]).toBe(130);
+    expect(alt.every((a) => Number.isFinite(a))).toBe(true);
   });
 });
