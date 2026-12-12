@@ -1,7 +1,7 @@
 // Réglages de l'utilisatrice, sauvegardés sur l'appareil (localStorage).
 
 export interface Reglages {
-  nombreNiveaux: number; // niveaux de la molette du vélo
+  nombreNiveaux: number; // niveaux de résistance de la console du vélo
   niveauPlat: number; // niveau conseillé sur le plat
   pasPente: number; // % de pente pour +1 niveau
   niveauMax: number; // niveau conseillé maximal

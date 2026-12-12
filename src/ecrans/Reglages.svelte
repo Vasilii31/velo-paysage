@@ -6,12 +6,12 @@
 
   type CleNum = 'nombreNiveaux' | 'niveauPlat' | 'pasPente' | 'niveauMax' | 'vitesseA60' | 'delaiAnnonce';
   const lignes: { cle: CleNum; nom: string; aide: string; pas: number; unite: string }[] = [
-    { cle: 'nombreNiveaux', nom: 'Niveaux du vélo', aide: 'Nombre de crans sur la molette', pas: 1, unite: '' },
+    { cle: 'nombreNiveaux', nom: 'Niveaux du vélo', aide: 'Nombre de niveaux de résistance (boutons UP / DOWN de la console)', pas: 1, unite: '' },
     { cle: 'niveauPlat', nom: 'Niveau sur le plat', aide: 'Le niveau confortable quand la route est plate', pas: 1, unite: '' },
     { cle: 'pasPente', nom: 'Pente pour +1 niveau', aide: 'Plus ce chiffre est grand, plus les côtes sont douces', pas: 0.5, unite: ' %' },
     { cle: 'niveauMax', nom: 'Niveau maximal', aide: "L'app ne conseille jamais plus que ce niveau", pas: 1, unite: '' },
     { cle: 'vitesseA60', nom: 'Vitesse à 60 tours/min', aide: 'Vitesse du paysage sur le plat', pas: 1, unite: ' km/h' },
-    { cle: 'delaiAnnonce', nom: 'Annonce avant changement', aide: 'Temps pour tourner la molette', pas: 1, unite: ' s' }
+    { cle: 'delaiAnnonce', nom: 'Annonce avant changement', aide: 'Temps pour régler la résistance sur la console', pas: 1, unite: ' s' }
   ];
 
   function changer(cle: CleNum, delta: number) {
