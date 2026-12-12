@@ -87,3 +87,29 @@ export function denivelePositif(altitudes: number[]): number {
   for (let i = 1; i < altitudes.length; i++) total += Math.max(0, altitudes[i] - altitudes[i - 1]);
   return total;
 }
+
+/**
+ * Corrige un profil bruité (spec 0.2, Q6) : lissage sur `fenetre` mètres, pentes plafonnées à
+ * ±`penteMax` %, puis altitudes reconstruites à partir des pentes corrigées (profil cohérent).
+ * `plafonnees` est la part des points dont la pente lissée dépassait le plafond.
+ */
+export function corrigerRelief(
+  altitudesBrutes: number[],
+  distances: number[],
+  pas: number,
+  fenetre: number,
+  penteMax: number
+): { alt: number[]; pente: number[]; plafonnees: number } {
+  const lisse = lisser(altitudesBrutes, pas, fenetre);
+  const brutes = pentes(lisse, distances);
+  let depassements = 0;
+  const pente = brutes.map((p) => {
+    if (Math.abs(p) > penteMax) depassements++;
+    return Math.max(-penteMax, Math.min(penteMax, p));
+  });
+  const alt = [lisse[0] ?? 0];
+  for (let i = 1; i < lisse.length; i++) {
+    alt.push(alt[i - 1] + (pente[i - 1] / 100) * (distances[i] - distances[i - 1]));
+  }
+  return { alt, pente, plafonnees: lisse.length ? depassements / lisse.length : 0 };
+}

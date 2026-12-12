@@ -1,10 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { cap, distance, lisser, pentes, reechantillonner, denivelePositif } from '../src/lib/geo';
-import { Annonceur, facteurPente, niveauConseille, vitesse } from '../src/lib/effort';
+import { cap, corrigerRelief, distance, lisser, pentes, reechantillonner, denivelePositif } from '../src/lib/geo';
+import { Annonceur, facteurPente, niveauConseille, pourcentParNiveau, vitesse } from '../src/lib/effort';
+import { Calibrage } from '../src/lib/calibrage';
+import { candidatsParDirection, estUnCol, insererEtape, memeVersant } from '../src/lib/recherche';
 import { REGLAGES_DEFAUT, normaliser, chargerReglages, sauverReglages } from '../src/lib/reglages';
 import { CalculCadence, lireTrameCSC } from '../src/lib/cadence';
 import { indexA, panoA, penteMoyenneDevant, type PointParcours } from '../src/lib/parcours';
-import { construireParcours, indicesAltitude, interpolerAltitudes, trousDeCouverture } from '../src/lib/preparation';
+import {
+  choisirVignette,
+  construireParcours,
+  indicesAltitude,
+  interpolerAltitudes,
+  photoAcceptable,
+  trousDeCouverture
+} from '../src/lib/preparation';
 
 const R = REGLAGES_DEFAUT;
 
@@ -31,12 +40,16 @@ describe('géométrie', () => {
 });
 
 describe('effort', () => {
-  it('niveau conseillé : table de la spec (plat 3, pas 2 %, max 6)', () => {
+  it('niveau conseillé : échelle 0.2 (plat 3, côte raide 8 à 10 %)', () => {
     expect(niveauConseille(0, R)).toBe(3);
     expect(niveauConseille(2, R)).toBe(4);
     expect(niveauConseille(4, R)).toBe(5);
-    expect(niveauConseille(12, R)).toBe(6); // plafonné au maximum
-    expect(niveauConseille(-6, R)).toBe(1); // jamais sous 1
+    expect(niveauConseille(10, R)).toBe(8);
+    expect(niveauConseille(20, R)).toBe(9); // pente plafonnée à 12 %
+    expect(niveauConseille(-2, R)).toBe(2); // un niveau de moins tous les 2 % en descente
+    expect(niveauConseille(-8, R)).toBe(1); // jamais sous 1
+    expect(niveauConseille(10, { ...R, niveauCote: 9 })).toBe(9);
+    expect(pourcentParNiveau({ ...R, niveauCote: 9 })).toBeCloseTo(1.67, 2);
   });
   it('vitesse : 15 km/h à 60 tr/min sur le plat, ×0,7 à +5 %', () => {
     expect(vitesse(60, 0, R) * 3.6).toBeCloseTo(15, 5);
@@ -71,46 +84,66 @@ describe('parcours', () => {
   });
 });
 
+function profilTest(pente: (d: number) => number, longueur = 3000): PointParcours[] {
+  const pts: PointParcours[] = [];
+  let alt = 100;
+  for (let d = 0; d <= longueur; d += 10) {
+    const p = pente(d);
+    pts.push({ d, lat: 0, lng: 0, alt, pente: p, pano: null });
+    alt += (p / 100) * 10;
+  }
+  return pts;
+}
+
+function rouler(pts: PointParcours[], v: number, duree: number) {
+  const a = new Annonceur(pts, R);
+  const changements: { t: number; d: number; niveau: number }[] = [];
+  const annonces: { d: number; puis: number[] }[] = [];
+  let d = 0;
+  for (let t = 0; t < duree; t += 0.5) {
+    const e = a.maj(d, v, t);
+    if (e.annonceDebute && e.annonce) annonces.push({ d, puis: e.annonce.puis });
+    if (e.vientDeChanger) changements.push({ t, d, niveau: e.niveau });
+    d += v * 0.5;
+  }
+  return { changements, annonces };
+}
+
 describe('annonceur', () => {
-  it('annonce la côte 10 s à l’avance, puis change de niveau', () => {
-    const pts = parcoursTest();
-    const a = new Annonceur(pts, R);
-    const v = 4; // m/s
-    let d = 0;
-    let annonceA: number | null = null;
-    let changeA: number | null = null;
-    for (let t = 0; t < 400; t += 0.5) {
-      const e = a.maj(d, v, t);
-      if (e.annonceDebute && annonceA === null) annonceA = d;
-      if (e.vientDeChanger && changeA === null) {
-        changeA = d;
-        expect(e.niveau).toBe(5);
-      }
-      d += v * 0.5;
-    }
-    expect(annonceA).not.toBeNull();
-    expect(changeA).not.toBeNull();
-    // le changement arrive avant le début de la côte (pente regardée sur 100 m devant)
-    expect(changeA!).toBeLessThanOrEqual(1000);
-    expect(changeA! - annonceA!).toBeCloseTo(40, -1); // 10 s × 4 m/s
+  it('côte à 4 % : deux marches (4 puis 5), le niveau 5 atteint au pied de la côte', () => {
+    const { changements, annonces } = rouler(parcoursTest(), 4, 400);
+    expect(changements.slice(0, 2).map((c) => c.niveau)).toEqual([4, 5]);
+    expect(changements[1].d).toBeLessThanOrEqual(1000);
+    expect(changements[1].t - changements[0].t).toBeGreaterThanOrEqual(6);
+    expect(annonces[0].puis).toEqual([5]); // « niveau 4, puis 5 »
   });
-  it('pas plus d’un changement par 30 s', () => {
-    const pts: PointParcours[] = [];
-    let alt = 0;
-    for (let d = 0; d <= 3000; d += 10) {
-      const pente = Math.floor(d / 150) % 2 === 0 ? 0 : 6; // alternance rapide
-      pts.push({ d, lat: 0, lng: 0, alt, pente, pano: null });
-      alt += (pente / 100) * 10;
-    }
-    const a = new Annonceur(pts, R);
-    const changements: number[] = [];
-    let d = 0;
-    for (let t = 0; t < 600; t += 0.5) {
-      if (a.maj(d, 5, t).vientDeChanger) changements.push(t);
-      d += 2.5;
+  it('rampe brutale à 8 % : un niveau à la fois, 6 s au moins entre deux marches, à temps', () => {
+    const pts = profilTest((d) => (d >= 1000 && d < 2500 ? 8 : 0));
+    const { changements } = rouler(pts, 4, 500);
+    const montee = changements.filter((c) => c.d < 1500);
+    expect(montee.map((c) => c.niveau)).toEqual([4, 5, 6, 7]);
+    for (let i = 1; i < montee.length; i++) expect(montee[i].t - montee[i - 1].t).toBeGreaterThanOrEqual(6);
+    expect(montee[montee.length - 1].d).toBeLessThanOrEqual(1010);
+  });
+  it('les marches suivent une côte qui se raidit doucement', () => {
+    // la pente monte de 0 à 8 % sur 800 m
+    const pts = profilTest((d) => (d < 1000 ? 0 : d < 1800 ? ((d - 1000) / 800) * 8 : 8), 3000);
+    const { changements } = rouler(pts, 4, 600);
+    const montee = changements.filter((c) => c.d < 2000);
+    expect(montee.map((c) => c.niveau)).toEqual([4, 5, 6, 7]);
+    // étalées le long de la rampe, pas toutes au pied
+    expect(montee[3].t - montee[0].t).toBeGreaterThan(60);
+  });
+  it('30 s au moins entre deux changements de sens', () => {
+    const pts = profilTest((d) => (Math.floor(d / 150) % 2 === 0 ? 0 : 6));
+    const { changements } = rouler(pts, 5, 600);
+    for (let i = 2; i < changements.length; i++) {
+      const sensAvant = Math.sign(changements[i - 1].niveau - (changements[i - 2]?.niveau ?? 3));
+      const sens = Math.sign(changements[i].niveau - changements[i - 1].niveau);
+      if (sens !== sensAvant) expect(changements[i].t - changements[i - 1].t).toBeGreaterThanOrEqual(30);
     }
     for (let i = 1; i < changements.length; i++) {
-      expect(changements[i] - changements[i - 1]).toBeGreaterThanOrEqual(30);
+      expect(Math.abs(changements[i].niveau - changements[i - 1].niveau)).toBe(1);
     }
   });
 });
@@ -146,27 +179,62 @@ describe('cadence CSC', () => {
 
 describe('réglages', () => {
   it('normalise et garde la cohérence', () => {
-    const r = normaliser({ ...R, nombreNiveaux: 6, niveauPlat: 9, niveauMax: 2 });
-    expect(r.niveauPlat).toBe(6);
-    expect(r.niveauMax).toBe(6);
+    const r = normaliser({ ...R, nombreNiveaux: 6, niveauPlat: 9, niveauCote: 2 });
+    expect(r.niveauPlat).toBe(5);
+    expect(r.niveauCote).toBe(6);
+    expect(REGLAGES_DEFAUT.nombreNiveaux).toBe(16);
   });
-  it('sauve et recharge', () => {
+  it('sauve et recharge, et reprend les réglages de la 0.1', () => {
     const memoire = new Map<string, string>();
     const s = { getItem: (k: string) => memoire.get(k) ?? null, setItem: (k: string, v: string) => void memoire.set(k, v) };
+    memoire.set('velo.reglages.v1', JSON.stringify({ nombreNiveaux: 8, niveauMax: 6, vitesseA60: 18, simulation: true }));
+    const repris = chargerReglages(s);
+    expect(repris.nombreNiveaux).toBe(16);
+    expect(repris.vitesseA60).toBe(18);
+    expect(repris.simulation).toBe(true);
     sauverReglages({ ...R, niveauPlat: 4 }, s);
     expect(chargerReglages(s).niveauPlat).toBe(4);
   });
 });
 
+describe('calibrage', () => {
+  it('mesure la croisière, monte d’un niveau par minute, s’arrête à « C’est dur »', () => {
+    const c = new Calibrage(3, 16);
+    let e = c.maj(0, 60);
+    for (let t = 0; t <= 120; t += 1) e = c.maj(t, t < 60 ? 50 : 66);
+    expect(e.croisiere).toBe(66);
+    expect(e.phase).toBe('paliers');
+    expect(e.niveau).toBe(4);
+    for (let t = 121; t <= 240; t += 1) e = c.maj(t, 64);
+    expect(e.niveau).toBe(6);
+    e = c.dur(250); // 10 s au niveau 6 : pas encore tenu
+    expect(e.resultat).toBe(5);
+  });
+  it('s’arrête si la cadence chute de 25 % pendant 20 s', () => {
+    const c = new Calibrage(3, 16);
+    let e = c.maj(0, 60);
+    for (let t = 0; t <= 120; t++) e = c.maj(t, 60);
+    for (let t = 121; t <= 200; t++) e = c.maj(t, t < 185 ? 60 : 40);
+    // niveau 5 commencé à 180 s ; chute à partir de 185 s, arrêt à 205 s
+    for (let t = 201; t <= 206; t++) e = c.maj(t, 40);
+    expect(e.phase).toBe('fini');
+    expect(e.raison).toBe('cadence');
+    expect(e.resultat).toBe(4);
+  });
+});
+
 describe('préparation', () => {
   it('assemble un parcours et repère les trous', () => {
-    const ech = Array.from({ length: 21 }, (_, i) => ({ d: i * 10, p: { lat: 45, lng: 6 + i * 0.0001 } }));
+    const ech = Array.from({ length: 101 }, (_, i) => ({ d: i * 10, p: { lat: 45, lng: 6 + i * 0.0001 } }));
     const alt = ech.map((_, i) => 100 + i * 0.5); // 5 %
-    const panos = ech.map((_, i) => (i >= 5 && i < 15 ? null : `p${i}`));
-    const p = construireParcours({ id: 'x', nom: 'X' }, ech, alt, panos);
-    expect(p.longueur_m).toBe(200);
-    expect(p.points[10].pente).toBeCloseTo(5, 1);
-    expect(trousDeCouverture(p)).toEqual([{ de: 50, a: 150 }]);
+    const panos = ech.map((_, i) => (i >= 45 && i < 55 ? null : `p${i}`));
+    const p = construireParcours({ id: 'x', nom: 'X', type: 'col' }, ech, alt, panos);
+    expect(p.longueur_m).toBe(1000);
+    expect(p.points[50].pente).toBeCloseTo(5, 1);
+    expect(p.version).toBe(2);
+    expect(p.vignette?.pano).toBe('p100');
+    expect(trousDeCouverture(p)).toEqual([{ de: 450, a: 550 }]);
+    expect(p.avertissements?.some((a) => a.includes('sans photo'))).toBe(true);
   });
 });
 
@@ -180,5 +248,69 @@ describe('altitudes espacées', () => {
     expect(alt[5]).toBe(110);
     expect(alt[11]).toBe(130);
     expect(alt.every((a) => Number.isFinite(a))).toBe(true);
+  });
+});
+
+describe('relief corrigé', () => {
+  it('lisse, plafonne à ±12 % et recalcule la montée', () => {
+    const dist = Array.from({ length: 101 }, (_, i) => i * 10);
+    // route plate avec un « mur » parasite de 40 m sur 30 m (fausse falaise)
+    const brut = dist.map((d) => (d >= 500 && d < 530 ? 140 : 100));
+    const r = corrigerRelief(brut, dist, 10, 200, 12);
+    expect(Math.max(...r.pente.map(Math.abs))).toBeLessThanOrEqual(12);
+    expect(denivelePositif(r.alt)).toBeLessThan(10);
+  });
+});
+
+describe('photos', () => {
+  const point = { lat: 45, lng: 6 };
+  it('ne garde que les photos Google proches du parcours', () => {
+    expect(photoAcceptable({ status: 'OK', pano_id: 'a', copyright: '© Google', location: point }, point)).toBe(true);
+    expect(photoAcceptable({ status: 'OK', pano_id: 'a', copyright: '© Jean Dupont', location: point }, point)).toBe(false);
+    expect(
+      photoAcceptable({ status: 'OK', pano_id: 'a', copyright: '© Google', location: { lat: 45.0005, lng: 6 } }, point)
+    ).toBe(false); // ≈ 55 m
+    expect(photoAcceptable({ status: 'ZERO_RESULTS' }, point)).toBe(false);
+  });
+  it('vignette : le sommet pour un col, le milieu sinon', () => {
+    const pts = parcoursTest();
+    expect(choisirVignette(pts, 'col')!.pano).toBe('p3000');
+    expect(choisirVignette(pts, 'balade')!.pano).toBe('p1500');
+  });
+});
+
+describe('recherche', () => {
+  it('reconnaît un col ou un sommet', () => {
+    expect(estUnCol({ category: 'mountain_pass', type: 'yes' })).toBe(true);
+    expect(estUnCol({ category: 'natural', type: 'peak' })).toBe(true);
+    expect(estUnCol({ category: 'place', type: 'village' })).toBe(false);
+  });
+  it('un village par direction, assez bas, le plus proche', () => {
+    const sommet = { lat: 44.174, lng: 5.279, nom: 'Ventoux', detail: '', altitude: 1910 };
+    const v = (nom: string, lat: number, lng: number, altitude: number) => ({ nom, lat, lng, altitude, detail: '' });
+    const res = candidatsParDirection(sommet, [
+      v('Bédoin', 44.124, 5.18, 300),
+      v('Plus loin même côté', 44.1, 5.13, 250),
+      v('Malaucène', 44.174, 5.132, 350),
+      v('Trop haut', 44.16, 5.3, 1700),
+      v('Sault', 44.09, 5.41, 765)
+    ]);
+    expect(res.map((r) => r.nom).sort()).toEqual(['Bédoin', 'Malaucène', 'Sault']);
+  });
+  it('même versant si les routes se rejoignent avant le sommet', () => {
+    const fin = Array.from({ length: 60 }, (_, i) => ({ lat: 44 + i * 0.001, lng: 5 }));
+    const a = [{ lat: 43.95, lng: 4.95 }, ...fin];
+    const b = [{ lat: 43.95, lng: 5.05 }, ...fin];
+    const c = Array.from({ length: 60 }, (_, i) => ({ lat: 44.059 - i * 0.001, lng: 5 + i * 0.001 })).reverse();
+    expect(memeVersant(a, b)).toBe(true);
+    expect(memeVersant(a, c)).toBe(false);
+  });
+  it('insère une étape là où elle allonge le moins le trajet', () => {
+    const depart = { lat: 45, lng: 6 };
+    const arrivee = { lat: 45, lng: 6.1 };
+    const etape = { lat: 45.01, lng: 6.05 };
+    expect(insererEtape([depart, arrivee], etape)).toEqual([depart, etape, arrivee]);
+    const autre = { lat: 45.01, lng: 6.02 };
+    expect(insererEtape([depart, etape, arrivee], autre)).toEqual([depart, autre, etape, arrivee]);
   });
 });

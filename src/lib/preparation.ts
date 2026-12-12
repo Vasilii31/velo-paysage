@@ -1,26 +1,45 @@
-// Préparation d'un parcours : trace vélo, altitudes, pentes, panoramas Street View.
+// Préparation d'un parcours : trace, altitudes, pentes, panoramas Street View.
 // Faite une seule fois par parcours, puis gardée sur l'appareil.
 
-import type { EntreeCatalogue } from '../data/catalogue';
-import { denivelePositif, lisser, pentes, reechantillonner, type LatLng } from './geo';
-import type { Parcours, PointParcours } from './parcours';
+import { cap, corrigerRelief, denivelePositif, distance, reechantillonner, type LatLng } from './geo';
+import { VERSION_PARCOURS, type Parcours, type PointParcours, type TypeParcours } from './parcours';
 
 export const PAS_M = 10; // un point tous les 10 m
-export const LISSAGE_M = 80; // lissage du profil sur 80 m
+export const LISSAGE_M = 200; // lissage du profil sur 200 m (spec 0.2, Q6)
+export const PENTE_MAX = 12; // pentes plafonnées à ±12 %
+export const SEUIL_AVERTISSEMENT_RELIEF = 0.2; // plus de 20 % du parcours au plafond : profil douteux
+export const SEUIL_VARIANTE = 0.05; // plus de 5 % sans photo : on essaie la variante par les routes
+export const DISTANCE_MAX_PHOTO_M = 20; // photo trop loin du parcours : écartée
+export const TROU_M = 100; // passages sans photo signalés à partir de 100 m
 
 export type Progression = (etape: string, fait: number, total: number) => void;
 
+/** Ce qu'il faut pour préparer un parcours : un nom et les points choisis. */
+export interface Demande {
+  id: string;
+  nom: string;
+  type: TypeParcours;
+  sous_titre?: string;
+  passages: LatLng[];
+}
+
 // --- Étapes réseau ----------------------------------------------------------
 
-/** Itinéraire vélo via le serveur OSRM « vélo » de la communauté OpenStreetMap (gratuit, usage modéré). */
-export async function calculerTrace(passages: LatLng[]): Promise<LatLng[]> {
+export type ProfilItineraire = 'velo' | 'voiture';
+
+/**
+ * Itinéraire via les serveurs OSRM de la communauté OpenStreetMap (gratuits, usage modéré).
+ * « voiture » sert de variante qui reste sur les routes (mieux photographiées par Google).
+ */
+export async function calculerTrace(passages: LatLng[], profil: ProfilItineraire = 'velo'): Promise<LatLng[]> {
   const coords = passages.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
-  const url = `https://routing.openstreetmap.de/routed-bike/route/v1/driving/${coords}?overview=full&geometries=geojson`;
+  const serveur = profil === 'velo' ? 'routed-bike' : 'routed-car';
+  const url = `https://routing.openstreetmap.de/${serveur}/route/v1/driving/${coords}?overview=full&geometries=geojson`;
   const rep = await fetch(url);
   if (!rep.ok) throw new Error(`Calcul d'itinéraire impossible (${rep.status})`);
   const json = await rep.json();
   const ligne: [number, number][] | undefined = json?.routes?.[0]?.geometry?.coordinates;
-  if (!ligne?.length) throw new Error("Aucun itinéraire vélo trouvé entre ces points");
+  if (!ligne?.length) throw new Error('Aucun itinéraire trouvé entre ces points');
   return ligne.map(([lng, lat]) => ({ lat, lng }));
 }
 
@@ -53,16 +72,14 @@ export function interpolerAltitudes(n: number, indices: number[], valeurs: numbe
 const attendre = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Altitudes via Open-Meteo (Copernicus DEM 90 m, monde entier).
- * Le service gratuit compte chaque point comme un appel (600 par minute) :
- * on demande un point tous les 50 m, par lots de 100, et on patiente puis réessaie
- * en cas de refus 429 (limite atteinte).
+ * Altitudes brutes de points quelconques via Open-Meteo (Copernicus DEM 90 m), par lots de 100.
+ * Le service gratuit compte chaque point comme un appel (600 par minute) : en cas de refus 429,
+ * on patiente une minute puis on réessaie (3 fois au plus).
  */
-export async function obtenirAltitudes(points: LatLng[], progres?: Progression): Promise<number[]> {
-  const indices = indicesAltitude(points.length);
+export async function altitudesDe(points: LatLng[], progres?: Progression): Promise<number[]> {
   const valeurs: number[] = [];
-  for (let i = 0; i < indices.length; i += 100) {
-    const lot = indices.slice(i, i + 100).map((k) => points[k]);
+  for (let i = 0; i < points.length; i += 100) {
+    const lot = points.slice(i, i + 100);
     const lat = lot.map((p) => p.lat.toFixed(5)).join(',');
     const lng = lot.map((p) => p.lng.toFixed(5)).join(',');
     const url = `https://api.open-meteo.com/v1/elevation?latitude=${lat}&longitude=${lng}`;
@@ -81,77 +98,166 @@ export async function obtenirAltitudes(points: LatLng[], progres?: Progression):
     }
     const json = await rep.json();
     valeurs.push(...(json.elevation as number[]));
-    progres?.('Altitudes', Math.min(indices.length, i + 100), indices.length);
+    progres?.('Altitudes', Math.min(points.length, i + 100), points.length);
   }
+  return valeurs;
+}
+
+/** Altitudes de tous les points (espacés de 10 m) : une demandée tous les 50 m, puis interpolées. */
+export async function obtenirAltitudes(points: LatLng[], progres?: Progression): Promise<number[]> {
+  const indices = indicesAltitude(points.length);
+  const valeurs = await altitudesDe(
+    indices.map((k) => points[k]),
+    progres
+  );
   return interpolerAltitudes(points.length, indices, valeurs);
 }
 
+/** Réponse utile de l'API de métadonnées Street View. */
+export interface MetaPano {
+  status: string;
+  pano_id?: string;
+  copyright?: string;
+  location?: { lat: number; lng: number };
+  error_message?: string;
+}
+
 /**
- * Panorama Street View le plus proche de chaque point, via l'API de métadonnées
- * (gratuite, sans quota selon la documentation Google).
+ * Garde-t-on cette photo ? Seulement une photo de la voiture Google (pas les photos 360° de
+ * particuliers, souvent prises à l'intérieur), à moins de 20 m du point du parcours.
+ */
+export function photoAcceptable(meta: MetaPano, point: LatLng): boolean {
+  if (meta.status !== 'OK' || !meta.pano_id) return false;
+  if (!/google/i.test(meta.copyright ?? '')) return false;
+  if (meta.location && distance(meta.location, point) > DISTANCE_MAX_PHOTO_M) return false;
+  return true;
+}
+
+/**
+ * Panorama Street View le plus proche de chaque point, via l'API de métadonnées (gratuite).
  */
 export async function trouverPanoramas(
   points: LatLng[],
   cle: string,
   progres?: Progression,
+  etape = 'Photos Street View',
   parallele = 8
 ): Promise<(string | null)[]> {
   const resultats: (string | null)[] = new Array(points.length).fill(null);
   let suivant = 0;
   let faits = 0;
+  let erreurCle: Error | null = null;
   async function ouvrier() {
-    while (suivant < points.length) {
+    while (suivant < points.length && !erreurCle) {
       const i = suivant++;
       const p = points[i];
       const url =
         `https://maps.googleapis.com/maps/api/streetview/metadata?location=${p.lat},${p.lng}` +
         `&radius=25&source=outdoor&key=${encodeURIComponent(cle)}`;
       try {
-        const json = await (await fetch(url)).json();
-        if (json.status === 'OK') resultats[i] = json.pano_id as string;
-        else if (json.status === 'REQUEST_DENIED') throw new Error(`Clé Google refusée : ${json.error_message ?? ''}`);
-      } catch (e) {
-        if (e instanceof Error && e.message.startsWith('Clé Google')) throw e;
+        const meta = (await (await fetch(url)).json()) as MetaPano;
+        if (meta.status === 'REQUEST_DENIED') erreurCle = new Error(`Clé Google refusée : ${meta.error_message ?? ''}`);
+        else if (photoAcceptable(meta, p)) resultats[i] = meta.pano_id!;
+      } catch {
+        /* point sans photo */
       }
       faits++;
-      if (faits % 20 === 0 || faits === points.length) progres?.('Panoramas Street View', faits, points.length);
+      if (faits % 20 === 0 || faits === points.length) progres?.(etape, faits, points.length);
     }
   }
   await Promise.all(Array.from({ length: parallele }, ouvrier));
+  if (erreurCle) throw erreurCle;
   return resultats;
+}
+
+/** Part des points sans photo. */
+export function partSansPhoto(panos: (string | null)[]): number {
+  return panos.length ? panos.filter((p) => !p).length / panos.length : 1;
 }
 
 // --- Assemblage (pur, testé) ----------------------------------------------------
 
+/** Point de la vignette : le sommet pour un col, le milieu sinon ; le point avec photo le plus proche. */
+export function choisirVignette(points: PointParcours[], type: TypeParcours): Parcours['vignette'] {
+  if (!points.length) return null;
+  const vise = type === 'col' ? points.length - 1 : Math.floor(points.length / 2);
+  let meilleur = -1;
+  for (let ecart = 0; ecart < points.length; ecart++) {
+    for (const i of [vise - ecart, vise + ecart]) {
+      if (i >= 0 && i < points.length && points[i].pano) {
+        meilleur = i;
+        break;
+      }
+    }
+    if (meilleur >= 0) break;
+  }
+  if (meilleur < 0) return null;
+  // Orientation dans le sens du trajet (vers 20 m plus loin, ou depuis 20 m avant en fin de parcours).
+  const ia = Math.max(0, Math.min(meilleur, points.length - 3));
+  const a = points[ia];
+  const b = points[Math.min(points.length - 1, ia + 2)];
+  return { i: meilleur, pano: points[meilleur].pano!, cap: Math.round(cap(a, b)) };
+}
+
+/** Pente la plus raide tenue sur `longueur` mètres. */
+export function penteMaxTenue(points: PointParcours[], longueur = 100): number {
+  const n = Math.max(1, Math.round(longueur / PAS_M));
+  let max = 0;
+  for (let i = 0; i + n < points.length; i++) {
+    const dd = points[i + n].d - points[i].d;
+    if (dd > 0) max = Math.max(max, ((points[i + n].alt - points[i].alt) / dd) * 100);
+  }
+  return Math.round(max * 10) / 10;
+}
+
 export function construireParcours(
-  entree: Pick<EntreeCatalogue, 'id' | 'nom'>,
+  demande: Pick<Demande, 'id' | 'nom'> & Partial<Demande>,
   echantillons: { d: number; p: LatLng }[],
   altitudesBrutes: number[],
-  panos: (string | null)[]
+  panos: (string | null)[],
+  avertissements: string[] = []
 ): Parcours {
   const distances = echantillons.map((e) => e.d);
-  const alt = lisser(altitudesBrutes, PAS_M, LISSAGE_M);
-  const pente = pentes(alt, distances);
+  const relief = corrigerRelief(altitudesBrutes, distances, PAS_M, LISSAGE_M, PENTE_MAX);
   const points: PointParcours[] = echantillons.map((e, i) => ({
     d: Math.round(e.d * 10) / 10,
     lat: Math.round(e.p.lat * 1e6) / 1e6,
     lng: Math.round(e.p.lng * 1e6) / 1e6,
-    alt: Math.round(alt[i] * 10) / 10,
-    pente: Math.round(pente[i] * 10) / 10,
+    alt: Math.round(relief.alt[i] * 10) / 10,
+    pente: Math.round(relief.pente[i] * 10) / 10,
     pano: panos[i] ?? null
   }));
-  return {
-    id: entree.id,
-    nom: entree.nom,
+  const type = demande.type ?? 'balade';
+  const avert = [...avertissements];
+  if (relief.plafonnees > SEUIL_AVERTISSEMENT_RELIEF) {
+    avert.push('Le relief de ce parcours est approximatif, les conseils de résistance aussi.');
+  }
+  const parcours: Parcours = {
+    id: demande.id,
+    nom: demande.nom,
     longueur_m: Math.round(distances[distances.length - 1] ?? 0),
-    denivele_positif_m: Math.round(denivelePositif(alt)),
+    denivele_positif_m: Math.round(denivelePositif(relief.alt)),
     prepare_le: new Date().toISOString(),
-    points
+    points,
+    version: VERSION_PARCOURS,
+    type,
+    sous_titre: demande.sous_titre,
+    passages: demande.passages,
+    vignette: choisirVignette(points, type),
+    avertissements: avert
   };
+  parcours.pente_max = penteMaxTenue(points);
+  const trous = trousDeCouverture(parcours);
+  if (trous.length) {
+    avert.push(
+      `${trous.length} passage(s) sans photo Street View. Ajoute une étape pour les contourner si tu veux.`
+    );
+  }
+  return parcours;
 }
 
-/** Tronçons sans panorama de plus de `seuil` mètres (pour signaler les trous de couverture). */
-export function trousDeCouverture(p: Parcours, seuil = 50): { de: number; a: number }[] {
+/** Tronçons sans panorama d'au moins `seuil` mètres (pour signaler les trous de couverture). */
+export function trousDeCouverture(p: Parcours, seuil = TROU_M): { de: number; a: number }[] {
   const trous: { de: number; a: number }[] = [];
   let debut: number | null = null;
   for (const pt of p.points) {
@@ -166,16 +272,45 @@ export function trousDeCouverture(p: Parcours, seuil = 50): { de: number; a: num
   return trous;
 }
 
-export async function preparerParcours(
-  entree: EntreeCatalogue,
+/** Trace rééchantillonnée et ses photos. */
+async function traceEtPhotos(
+  passages: LatLng[],
+  profil: ProfilItineraire,
   cle: string,
   progres?: Progression
-): Promise<Parcours> {
-  progres?.('Itinéraire vélo', 0, 1);
-  const trace = await calculerTrace(entree.passages);
+) {
+  const trace = await calculerTrace(passages, profil);
   const echantillons = reechantillonner(trace, PAS_M);
-  const pts = echantillons.map((e) => e.p);
-  const altitudes = await obtenirAltitudes(pts, progres);
-  const panos = await trouverPanoramas(pts, cle, progres);
-  return construireParcours(entree, echantillons, altitudes, panos);
+  const panos = await trouverPanoramas(
+    echantillons.map((e) => e.p),
+    cle,
+    progres,
+    profil === 'velo' ? 'Photos Street View' : 'Photos de la variante par les routes'
+  );
+  return { echantillons, panos };
+}
+
+export async function preparerParcours(entree: Demande, cle: string, progres?: Progression): Promise<Parcours> {
+  // Copie simple (les objets réactifs de l'interface ne peuvent pas être enregistrés tels quels).
+  const demande: Demande = { ...entree, passages: entree.passages.map((p) => ({ lat: p.lat, lng: p.lng })) };
+  progres?.('Itinéraire', 0, 1);
+  let choix = await traceEtPhotos(demande.passages, 'velo', cle, progres);
+  const avertissements: string[] = [];
+  if (partSansPhoto(choix.panos) > SEUIL_VARIANTE) {
+    try {
+      progres?.('Variante par les routes', 0, 1);
+      const variante = await traceEtPhotos(demande.passages, 'voiture', cle, progres);
+      if (partSansPhoto(variante.panos) < partSansPhoto(choix.panos)) {
+        choix = variante;
+        avertissements.push('Itinéraire ajusté pour rester sur des routes photographiées.');
+      }
+    } catch {
+      /* on garde l'itinéraire vélo */
+    }
+  }
+  const altitudes = await obtenirAltitudes(
+    choix.echantillons.map((e) => e.p),
+    progres
+  );
+  return construireParcours(demande, choix.echantillons, altitudes, choix.panos, avertissements);
 }

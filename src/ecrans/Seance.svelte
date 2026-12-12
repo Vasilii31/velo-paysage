@@ -4,6 +4,7 @@
   import { indexA, panoA } from '../lib/parcours';
   import { Annonceur, vitesse } from '../lib/effort';
   import { cap } from '../lib/geo';
+  import { trousDeCouverture, TROU_M } from '../lib/preparation';
   import { SourceSimulee } from '../lib/cadence';
   import { bip, chargerGoogleMaps, garderEcranAllume, libererEcran } from '../lib/appareil';
   import { app } from '../etat.svelte';
@@ -12,22 +13,50 @@
 
   // La séance porte sur un seul parcours : on lit sa valeur initiale volontairement.
   // svelte-ignore state_referenced_locally
-  const pts = parcours.points;
+  const P = parcours;
+  const pts = P.points;
   const reglages = app.reglages;
   const source = app.source();
   const simulee = source instanceof SourceSimulee ? source : null;
   const annonceur = new Annonceur(pts, reglages);
+  const total = P.longueur_m;
+  const trous = trousDeCouverture(P, TROU_M);
 
-  let conteneur: HTMLDivElement;
-  let panorama: google.maps.StreetViewPanorama | null = null;
-  let panoActuel: string | null = null;
+  // Premier point de chaque photo : sert à l'ordre des photos, à l'orientation et au zoom.
+  const premierIndex = new Map<string, number>();
+  pts.forEach((p, i) => {
+    if (p.pano && !premierIndex.has(p.pano)) premierIndex.set(p.pano, i);
+  });
+  const idx = (id: string | null) => (id ? (premierIndex.get(id) ?? -1) : -1);
+  function capDe(id: string): number {
+    const i = idx(id);
+    const a = pts[Math.max(0, Math.min(i, pts.length - 3))];
+    const b = pts[Math.min(pts.length - 1, Math.max(0, Math.min(i, pts.length - 3)) + 2)];
+    return cap(a, b);
+  }
+
+  // --- Deux panoramas superposés : on voit l'un, l'autre charge la photo suivante (spec 0.2, Q9).
+  interface Emplacement {
+    div: HTMLDivElement | null;
+    pano: google.maps.StreetViewPanorama | null;
+    id: string | null;
+    prete: boolean;
+    depuis: number;
+  }
+  const emp: Emplacement[] = [
+    { div: null, pano: null, id: null, prete: false, depuis: 0 },
+    { div: null, pano: null, id: null, prete: false, depuis: 0 }
+  ];
+  let visible = $state(0);
+  let echelle = $state(1);
+  let enFondu = false;
 
   let d = $state(0);
   let v = $state(0);
   let cadence = $state(0);
   let niveau = $state(reglages.niveauPlat);
   let pente = $state(0);
-  let annonce = $state<{ niveau: number; resteS: number } | null>(null);
+  let annonce = $state<{ niveau: number; resteS: number; puis: number[] } | null>(null);
   let enPause = $state(true);
   let capteurPerdu = $state(false);
   let termine = $state(false);
@@ -35,13 +64,20 @@
   let dureeActive = $state(0);
   let montee = $state(0);
   let cadenceSimulee = $state(0);
+  let trou = $state<{ de: number; a: number } | null>(null);
+
+  // --- Mini-carte (spec 0.2, Q4)
+  let miniVisible = $state(reglages.miniCarte);
+  let conteneurCarte = $state<HTMLDivElement | null>(null);
+  let carte: google.maps.Map | null = null;
+  let faite: google.maps.Polyline | null = null;
+  let point: google.maps.Marker | null = null;
+  let derniereMajCarte = 0;
 
   let minuterie: ReturnType<typeof setInterval> | null = null;
   let precedentMs = 0;
   let debutMs = 0;
 
-  // svelte-ignore state_referenced_locally
-  const total = parcours.longueur_m;
   const altMin = Math.min(...pts.map((p) => p.alt));
   const altMax = Math.max(...pts.map((p) => p.alt));
   const L = 1000;
@@ -57,19 +93,112 @@
     return 'var(--vert)';
   }
 
-  function orienter(dist: number) {
-    const i = indexA(pts, dist);
-    const j = indexA(pts, dist + 20);
-    if (j > i && panorama) panorama.setPov({ heading: cap(pts[i], pts[j]), pitch: 0 });
+  function charger(k: number, id: string) {
+    const e = emp[k];
+    if (!e.pano) return;
+    e.id = id;
+    e.prete = false;
+    e.depuis = performance.now();
+    e.pano.setPano(id);
+    e.pano.setPov({ heading: capDe(id), pitch: 0 });
+  }
+
+  /** Photo suivante, différente de celle affichée, dans les 60 m qui viennent. */
+  function panoSuivant(actuel: string): string | null {
+    const i0 = indexA(pts, d);
+    for (let i = i0 + 1; i < pts.length && pts[i].d - d <= 60; i++) {
+      if (pts[i].pano && pts[i].pano !== actuel) return pts[i].pano;
+    }
+    return null;
+  }
+
+  function basculer() {
+    enFondu = true;
+    visible = 1 - visible;
+    setTimeout(() => (enFondu = false), 450);
   }
 
   function majPanorama() {
-    const id = panoA(pts, d);
-    if (!panorama || !id || id === panoActuel) return;
-    panoActuel = id;
-    panorama.setPano(id);
-    orienter(d);
+    const cible = panoA(pts, d);
+    const vis = emp[visible];
+    const cach = emp[1 - visible];
+    if (!cible || !vis.pano || !cach.pano) return;
+
+    if (cible === vis.id) {
+      const suivant = panoSuivant(cible);
+      if (suivant && cach.id !== suivant && !enFondu && (cach.prete || performance.now() - cach.depuis > 2500 || !cach.id)) {
+        charger(1 - visible, suivant);
+      }
+    } else if (cach.id === cible) {
+      if (cach.prete && !enFondu) basculer();
+    } else if (cach.prete && !enFondu && idx(cach.id) > idx(vis.id) && idx(cach.id) <= idx(cible)) {
+      basculer(); // la photo prête est plus proche que celle affichée : on la montre
+    } else if (!enFondu && (cach.prete || !cach.id || performance.now() - cach.depuis > 2500)) {
+      charger(1 - visible, cible); // le réseau traîne : on saute à la photo la plus proche
+    }
+
+    // Léger zoom avant continu entre deux photos
+    const debut = pts[Math.max(0, idx(emp[visible].id))]?.d ?? 0;
+    const suite = panoSuivant(emp[visible].id ?? '');
+    const fin = suite ? pts[idx(suite)].d : debut + 12;
+    const prog = Math.max(0, Math.min(1, (d - debut) / Math.max(5, fin - debut)));
+    echelle = 1 + 0.12 * prog;
   }
+
+  function majCarte(force = false) {
+    if (!carte || !faite || !point) return;
+    const maintenant = performance.now();
+    if (!force && maintenant - derniereMajCarte < 1000) return;
+    derniereMajCarte = maintenant;
+    const i = indexA(pts, d);
+    faite.setPath(pts.slice(0, i + 1).filter((_, j) => j % 3 === 0 || j === i));
+    point.setPosition(pts[i]);
+  }
+
+  async function creerCarte() {
+    if (carte || !conteneurCarte) return;
+    await chargerGoogleMaps();
+    carte = new google.maps.Map(conteneurCarte, {
+      mapTypeId: 'terrain',
+      disableDefaultUI: true,
+      gestureHandling: 'none',
+      keyboardShortcuts: false,
+      clickableIcons: false
+    });
+    const b = new google.maps.LatLngBounds();
+    pts.forEach((p, i) => i % 10 === 0 && b.extend(p));
+    b.extend(pts[pts.length - 1]);
+    carte.fitBounds(b, 12);
+    new google.maps.Polyline({
+      path: pts.filter((_, i) => i % 3 === 0),
+      map: carte,
+      strokeColor: '#ffffff',
+      strokeWeight: 4
+    });
+    faite = new google.maps.Polyline({ path: [], map: carte, strokeColor: '#3fa564', strokeWeight: 5 });
+    point = new google.maps.Marker({
+      position: pts[0],
+      map: carte,
+      icon: {
+        path: google.maps.SymbolPath.CIRCLE,
+        scale: 7,
+        fillColor: '#3a86c8',
+        fillOpacity: 1,
+        strokeColor: '#fff',
+        strokeWeight: 2
+      }
+    });
+    majCarte(true);
+  }
+
+  function basculerMiniCarte() {
+    miniVisible = !miniVisible;
+    app.majReglages({ ...app.reglages, miniCarte: miniVisible });
+  }
+
+  $effect(() => {
+    if ((miniVisible || trou) && conteneurCarte) creerCarte().catch(() => {});
+  });
 
   function tic() {
     const maintenant = performance.now();
@@ -90,9 +219,11 @@
       const apres = pts[indexA(pts, d)].alt;
       if (apres > avant) montee += apres - avant;
       dureeActive += dt;
-      majPanorama();
       if (d >= total) termine = true;
     }
+    majPanorama();
+    majCarte();
+    trou = trous.find((x) => d >= x.de && d < x.a) ?? null;
 
     const e = annonceur.maj(d, v, t);
     niveau = e.niveau;
@@ -105,26 +236,39 @@
     try {
       await chargerGoogleMaps();
       const premier = panoA(pts, 0);
-      panorama = new google.maps.StreetViewPanorama(conteneur, {
-        pano: premier ?? undefined,
-        pov: { heading: 0, pitch: 0 },
-        disableDefaultUI: true,
-        clickToGo: false,
-        linksControl: false,
-        panControl: false,
-        zoomControl: false,
-        addressControl: false,
-        fullscreenControl: false,
-        motionTracking: false,
-        motionTrackingControl: false,
-        showRoadLabels: false,
-        scrollwheel: false,
-        disableDoubleClickZoom: true
-      });
-      panoActuel = premier;
-      orienter(0);
-    } catch (e) {
-      erreur = e instanceof Error ? e.message : String(e);
+      for (let k = 0; k < 2; k++) {
+        const e = emp[k];
+        e.pano = new google.maps.StreetViewPanorama(e.div!, {
+          pano: premier ?? undefined,
+          pov: { heading: premier ? capDe(premier) : 0, pitch: 0 },
+          disableDefaultUI: true,
+          clickToGo: false,
+          linksControl: false,
+          panControl: false,
+          zoomControl: false,
+          addressControl: false,
+          fullscreenControl: false,
+          motionTracking: false,
+          motionTrackingControl: false,
+          showRoadLabels: false,
+          scrollwheel: false,
+          disableDoubleClickZoom: true
+        });
+        e.id = premier;
+        e.depuis = performance.now();
+        // Une fois la photo chargée, on remet l'orientation (Google remet parfois la sienne).
+        e.pano.addListener('status_changed', () => {
+          if (e.pano?.getStatus() !== google.maps.StreetViewStatus.OK) return;
+          const id = e.id;
+          setTimeout(() => {
+            if (e.id !== id || !id) return;
+            e.pano?.setPov({ heading: capDe(id), pitch: 0 });
+            e.prete = true;
+          }, 350);
+        });
+      }
+    } catch (err) {
+      erreur = err instanceof Error ? err.message : String(err);
     }
     precedentMs = debutMs = performance.now();
     minuterie = setInterval(tic, 100);
@@ -144,7 +288,7 @@
     if (ev.key === 'ArrowDown') cadenceSimulee = Math.max(0, cadenceSimulee - 5);
   }
 
-  // « Quitter » : appui long de 1 s (retour d'Olivier : 2 s, c'était trop long)
+  // « Quitter » : appui long de 1 s
   let appuiQuitter: ReturnType<typeof setTimeout> | null = null;
   let quitterEnCours = $state(false);
   function debutQuitter() {
@@ -158,10 +302,19 @@
 
   const km = (m: number) => (m / 1000).toLocaleString('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   const duree = (s: number) => `${Math.floor(s / 60)} min ${String(Math.floor(s % 60)).padStart(2, '0')} s`;
+  const suite = (puis: number[]) =>
+    puis.length === 1 ? `, puis ${puis[0]}` : `, puis ${puis.slice(0, -1).join(', ')} et ${puis[puis.length - 1]}`;
 </script>
 
 <div class="seance">
-  <div class="panorama" bind:this={conteneur}></div>
+  {#each [0, 1] as k (k)}
+    <div
+      class="panorama"
+      class:visible={visible === k}
+      style:transform={visible === k ? `scale(${echelle})` : 'scale(1)'}
+      bind:this={emp[k].div}
+    ></div>
+  {/each}
 
   <button
     class="quitter"
@@ -180,7 +333,9 @@
     <span class="chiffre">{niveau}</span>
   </div>
   {#if annonce}
-    <div class="annonce">Dans {annonce.resteS} s : niveau {annonce.niveau}</div>
+    <div class="annonce">
+      Dans {annonce.resteS} s : niveau {annonce.niveau}{#if annonce.puis.length}<span class="puis">{suite(annonce.puis)}</span>{/if}
+    </div>
   {/if}
 
   {#if erreur}
@@ -197,6 +352,17 @@
     <div class="message">{d === 0 ? 'Pédale pour démarrer' : 'En pause – pédale pour repartir'}</div>
   {/if}
 
+  <div class="mini" class:cachee={!miniVisible && !trou} class:grande={!!trou}>
+    <div class="fond-carte" bind:this={conteneurCarte}></div>
+    {#if trou}
+      <div class="trou">Pas de photo ici, encore {Math.max(10, Math.round((trou.a - d) / 10) * 10)} m</div>
+    {/if}
+    <button class="voile-carte" aria-label="Masquer la mini-carte" onclick={basculerMiniCarte}></button>
+  </div>
+  {#if !miniVisible && !trou}
+    <button class="ouvrir-carte" onclick={basculerMiniCarte}>Carte</button>
+  {/if}
+
   <div class="bandeau">
     <div class="valeurs">
       <div><span>{km(total - d)}</span><small>km restants</small></div>
@@ -205,6 +371,9 @@
       <div><span>{pente > 0 ? '+' : ''}{pente.toFixed(0)} %</span><small>pente</small></div>
     </div>
     <svg class="profil" viewBox="0 0 {L} {H}" preserveAspectRatio="none" aria-label="Profil du parcours">
+      {#each trous as tr (tr.de)}
+        <rect x={xProfil(tr.de)} width={xProfil(tr.a - tr.de)} y="0" height={H} fill="rgba(160,170,180,0.18)" />
+      {/each}
       <path d={cheminProfil} fill="rgba(255,255,255,0.25)" />
       <rect x="0" y="0" width={xProfil(d)} height={H} fill="rgba(63,165,100,0.25)" />
       <line x1={xProfil(d)} x2={xProfil(d)} y1="0" y2={H} stroke="white" stroke-width="4" vector-effect="non-scaling-stroke" />
@@ -219,32 +388,54 @@
 </div>
 
 <style>
-  .seance { position: fixed; inset: 0; background: #000; }
-  .panorama { position: absolute; inset: 0; }
+  .seance { position: fixed; inset: 0; background: #000; overflow: hidden; }
+  .panorama {
+    position: absolute; inset: 0; opacity: 0; transition: opacity 0.4s ease; transform-origin: 50% 45%;
+    pointer-events: none;
+  }
+  .panorama.visible { opacity: 1; }
   .quitter {
-    position: absolute; top: 16px; left: 16px; z-index: 2;
+    position: absolute; top: 16px; left: 16px; z-index: 3;
     background: rgba(0, 0, 0, 0.55); border-radius: 12px; padding: 10px 16px; font-size: 18px;
     user-select: none; -webkit-user-select: none; touch-action: none; -webkit-touch-callout: none;
   }
   .quitter.actif { background: var(--rouge); transition: background 1s; }
   .quitter small { opacity: 0.7; }
   .niveau {
-    position: absolute; top: 16px; right: 16px; z-index: 2;
+    position: absolute; top: 16px; right: 16px; z-index: 3;
     min-width: 18vh; padding: 1vh 3vh 2vh; border-radius: 24px; text-align: center;
     box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4); transition: background 0.4s;
   }
   .etiquette { display: block; font-size: 3vh; font-weight: 600; }
   .chiffre { display: block; font-size: 16vh; font-weight: 800; line-height: 1; }
   .annonce {
-    position: absolute; top: calc(16px + 24vh); right: 16px; z-index: 2;
+    position: absolute; top: calc(16px + 24vh); right: 16px; z-index: 3; max-width: 60vw; text-align: right;
     background: rgba(0, 0, 0, 0.7); border-radius: 14px; padding: 10px 18px; font-size: 4vh; font-weight: 700;
   }
+  .puis { font-weight: 500; opacity: 0.85; }
   .message {
-    position: absolute; left: 50%; top: 40%; transform: translate(-50%, -50%); z-index: 2;
+    position: absolute; left: 50%; top: 40%; transform: translate(-50%, -50%); z-index: 3;
     background: rgba(0, 0, 0, 0.7); border-radius: 18px; padding: 18px 28px; font-size: 5vh; text-align: center;
   }
   .bravo h2 { margin: 0 0 8px; font-size: 7vh; }
   .bravo p { margin: 0 0 16px; font-size: 4vh; }
+  .mini {
+    position: absolute; right: 16px; bottom: calc(9vh + max(32px, 5vh) + max(15px, 2.2vh) + 64px); z-index: 2;
+    width: 25vh; height: 25vh; border-radius: 16px; overflow: hidden; border: 2px solid rgba(255, 255, 255, 0.6);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5); transition: all 0.5s ease;
+  }
+  .mini.cachee { opacity: 0; pointer-events: none; }
+  .mini.grande { right: 50%; bottom: 50%; transform: translate(50%, 50%); width: 60vh; height: 45vh; }
+  .fond-carte { position: absolute; inset: 0; background: #24303b; }
+  .voile-carte { position: absolute; inset: 0; background: transparent; }
+  .trou {
+    position: absolute; left: 0; right: 0; top: 0; z-index: 1; pointer-events: none;
+    background: rgba(0, 0, 0, 0.7); padding: 10px 14px; font-size: 3vh; font-weight: 700; text-align: center;
+  }
+  .ouvrir-carte {
+    position: absolute; right: 16px; bottom: calc(9vh + max(32px, 5vh) + max(15px, 2.2vh) + 64px); z-index: 2;
+    background: rgba(0, 0, 0, 0.6); border-radius: 12px; padding: 10px 16px; font-size: 18px;
+  }
   .bandeau {
     position: absolute; left: 0; right: 0; bottom: 0; z-index: 2;
     background: linear-gradient(transparent, rgba(0, 0, 0, 0.75) 30%);

@@ -2,6 +2,17 @@
 
 export const CLE_GOOGLE: string = import.meta.env.VITE_GOOGLE_MAPS_KEY ?? '';
 
+/**
+ * Photo Street View Static de la vignette. Google interdit de stocker l'image : seule l'adresse
+ * (pano_id) est gardée, l'image est chargée à l'affichage (cache normal du navigateur).
+ */
+export function urlVignette(pano: string, cap: number): string {
+  return (
+    `https://maps.googleapis.com/maps/api/streetview?size=400x240&pano=${encodeURIComponent(pano)}` +
+    `&heading=${Math.round(cap)}&fov=90&pitch=0&key=${encodeURIComponent(CLE_GOOGLE)}`
+  );
+}
+
 let chargementMaps: Promise<void> | null = null;
 
 /** Charge la Maps JavaScript API une seule fois. */

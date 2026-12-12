@@ -9,6 +9,8 @@ export interface PointParcours {
   pano: string | null; // identifiant du panorama Street View le plus proche, null si aucun
 }
 
+export type TypeParcours = 'col' | 'balade' | 'exemple';
+
 export interface Parcours {
   id: string;
   nom: string;
@@ -16,7 +18,17 @@ export interface Parcours {
   denivele_positif_m: number;
   prepare_le: string; // date ISO
   points: PointParcours[]; // espacés régulièrement (10 m)
+  // Ajouts de la 0.2 (absents des parcours préparés en 0.1)
+  version?: number; // 2 pour un parcours préparé avec la 0.2
+  type?: TypeParcours;
+  sous_titre?: string; // « depuis Bédoin », « Annecy → Talloires »
+  passages?: { lat: number; lng: number }[]; // points choisis, pour repréparer
+  vignette?: { i: number; pano: string; cap: number } | null; // photo de la carte d'accueil
+  avertissements?: string[];
+  pente_max?: number; // pente la plus raide tenue sur 100 m, en %
 }
+
+export const VERSION_PARCOURS = 2;
 
 /** Index du dernier point dont la distance est <= d (recherche dichotomique). */
 export function indexA(points: PointParcours[], d: number): number {

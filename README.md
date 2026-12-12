@@ -76,3 +76,6 @@ Pour livrer un parcours avec l'app (et éviter de le préparer sur chaque appare
 Le numéro de version est celui de `package.json`. Chaque version testée a son document de retours, qui sert à préparer la spec suivante.
 
 - **0.1** : prototype (parcours préparés, Street View, capteur de cadence, niveau conseillé). Retours : « Vélo Paysage – Retours de la version 0.1 » (Claude Docs).
+- **0.2** : recherche de cols (OpenStreetMap) et tracé de balades sur une carte, nouvel accueil avec photos, relief corrigé, photos Google uniquement, niveaux progressifs, transition sans flou, mini-carte, calibrage de l'effort (16 niveaux). Spec : « Vélo Paysage – Spec de la version 0.2 » (Claude Docs).
+
+Services utilisés par la 0.2, en plus de Google : Nominatim (recherche de lieux), Overpass (villages au pied des cols), OSRM vélo et voiture (itinéraires), Open-Meteo (altitudes). Tous gratuits, sans clé.

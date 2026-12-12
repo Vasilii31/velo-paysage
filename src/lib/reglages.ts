@@ -1,59 +1,77 @@
 // Réglages de l'utilisatrice, sauvegardés sur l'appareil (localStorage).
 
 export interface Reglages {
-  nombreNiveaux: number; // niveaux de résistance de la console du vélo
+  nombreNiveaux: number; // niveaux de résistance de la console du vélo (16 sur son vélo)
   niveauPlat: number; // niveau conseillé sur le plat
-  pasPente: number; // % de pente pour +1 niveau
-  niveauMax: number; // niveau conseillé maximal
+  niveauCote: number; // niveau « côte raide » : celui d'une pente de 10 % (calibrage)
+  calibreLe: string | null; // date ISO du dernier calibrage
+  cadenceCroisiere: number | null; // tr/min mesurés au calibrage
   vitesseA60: number; // km/h à 60 tours/min sur le plat
   delaiAnnonce: number; // secondes d'annonce avant un changement
   son: boolean;
   simulation: boolean; // cadence simulée par un curseur (tests sans capteur)
+  miniCarte: boolean; // mini-carte affichée pendant la séance
 }
 
 export const REGLAGES_DEFAUT: Reglages = {
-  nombreNiveaux: 8,
+  nombreNiveaux: 16,
   niveauPlat: 3,
-  pasPente: 2,
-  niveauMax: 6,
+  niveauCote: 8,
+  calibreLe: null,
+  cadenceCroisiere: null,
   vitesseA60: 15,
   delaiAnnonce: 10,
   son: true,
-  simulation: false
+  simulation: false,
+  miniCarte: true
 };
 
 export const BORNES = {
   nombreNiveaux: [4, 32],
-  pasPente: [1, 5],
   vitesseA60: [8, 25],
   delaiAnnonce: [5, 20]
 } as const;
 
-const CLE = 'velo.reglages.v1';
+const CLE = 'velo.reglages.v2';
+const CLE_V1 = 'velo.reglages.v1';
 
 const borner = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
 /** Ramène chaque valeur dans sa plage et garde la cohérence entre niveaux. */
 export function normaliser(r: Reglages): Reglages {
   const nombreNiveaux = borner(Math.round(r.nombreNiveaux), ...BORNES.nombreNiveaux);
-  const niveauPlat = borner(Math.round(r.niveauPlat), 1, nombreNiveaux);
+  const niveauPlat = borner(Math.round(r.niveauPlat), 1, nombreNiveaux - 1);
   return {
     nombreNiveaux,
     niveauPlat,
-    pasPente: borner(r.pasPente, ...BORNES.pasPente),
-    niveauMax: borner(Math.round(r.niveauMax), niveauPlat, nombreNiveaux),
+    niveauCote: borner(Math.round(r.niveauCote), niveauPlat + 1, nombreNiveaux),
+    calibreLe: typeof r.calibreLe === 'string' ? r.calibreLe : null,
+    cadenceCroisiere: typeof r.cadenceCroisiere === 'number' ? Math.round(r.cadenceCroisiere) : null,
     vitesseA60: borner(r.vitesseA60, ...BORNES.vitesseA60),
     delaiAnnonce: borner(Math.round(r.delaiAnnonce), ...BORNES.delaiAnnonce),
     son: !!r.son,
-    simulation: !!r.simulation
+    simulation: !!r.simulation,
+    miniCarte: r.miniCarte !== false
   };
 }
 
 export function chargerReglages(stockage: Pick<Storage, 'getItem'> = localStorage): Reglages {
   try {
     const brut = stockage.getItem(CLE);
-    if (!brut) return { ...REGLAGES_DEFAUT };
-    return normaliser({ ...REGLAGES_DEFAUT, ...JSON.parse(brut) });
+    if (brut) return normaliser({ ...REGLAGES_DEFAUT, ...JSON.parse(brut) });
+    // Reprise des réglages de la 0.1 : on garde vitesse, annonce, son et simulation.
+    const ancien = stockage.getItem(CLE_V1);
+    if (ancien) {
+      const v1 = JSON.parse(ancien);
+      return normaliser({
+        ...REGLAGES_DEFAUT,
+        vitesseA60: v1.vitesseA60 ?? REGLAGES_DEFAUT.vitesseA60,
+        delaiAnnonce: v1.delaiAnnonce ?? REGLAGES_DEFAUT.delaiAnnonce,
+        son: v1.son ?? true,
+        simulation: v1.simulation ?? false
+      });
+    }
+    return { ...REGLAGES_DEFAUT };
   } catch {
     return { ...REGLAGES_DEFAUT };
   }
