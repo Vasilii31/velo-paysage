@@ -1,16 +1,66 @@
 // Stockage local des parcours préparés (IndexedDB), pour ne payer la préparation qu'une fois.
 
 import type { Parcours } from './parcours';
+import type { Sortie } from './sorties';
 
 const BASE = 'velo';
 const TABLE = 'parcours';
+const SORTIES = 'sorties';
 
 function ouvrir(): Promise<IDBDatabase> {
   return new Promise((resoudre, rejeter) => {
-    const req = indexedDB.open(BASE, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(TABLE, { keyPath: 'id' });
+    const req = indexedDB.open(BASE, 2);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(TABLE)) db.createObjectStore(TABLE, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(SORTIES)) {
+        db.createObjectStore(SORTIES, { keyPath: 'id' }).createIndex('parcours', 'parcoursId');
+      }
+    };
     req.onsuccess = () => resoudre(req.result);
     req.onerror = () => rejeter(req.error);
+  });
+}
+
+// --- Sorties (performances) ---------------------------------------------------
+
+export async function ecrireSorties(sorties: Sortie[]): Promise<void> {
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const tx = db.transaction(SORTIES, 'readwrite');
+    sorties.forEach((s) => tx.objectStore(SORTIES).put(s));
+    tx.oncomplete = () => resoudre();
+    tx.onerror = () => rejeter(tx.error);
+  });
+}
+
+export async function listerSorties(): Promise<Sortie[]> {
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const req = db.transaction(SORTIES).objectStore(SORTIES).getAll();
+    req.onsuccess = () =>
+      resoudre(((req.result as Sortie[]) ?? []).sort((a, b) => b.date.localeCompare(a.date)));
+    req.onerror = () => rejeter(req.error);
+  });
+}
+
+export async function supprimerToutesLesSorties(): Promise<void> {
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const tx = db.transaction(SORTIES, 'readwrite');
+    tx.objectStore(SORTIES).clear();
+    tx.oncomplete = () => resoudre();
+    tx.onerror = () => rejeter(tx.error);
+  });
+}
+
+export async function ecrireParcoursPlusieurs(liste: Parcours[]): Promise<void> {
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const tx = db.transaction(TABLE, 'readwrite');
+    liste.forEach((p) => tx.objectStore(TABLE).put(p));
+    tx.oncomplete = () => resoudre();
+    tx.onerror = () => rejeter(tx.error);
   });
 }
 

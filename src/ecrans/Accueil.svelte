@@ -6,15 +6,31 @@
   import { preparerParcours } from '../lib/preparation';
   import { bluetoothDisponible } from '../lib/cadence';
   import { CLE_GOOGLE, pleinEcran, urlVignette } from '../lib/appareil';
+  import { classement, dateCourte, dureeTexte, type Sortie } from '../lib/sorties';
+  import { listerSorties } from '../lib/stockage';
   import { app } from '../etat.svelte';
 
   let {
+    annonce = null,
+    onAnnonceVue,
     onDemarrer,
     onReglages,
     onCol,
-    onBalade
-  }: { onDemarrer: (p: Parcours) => void; onReglages: () => void; onCol: () => void; onBalade: () => void } =
-    $props();
+    onBalade,
+    onSorties,
+    onFiche
+  }: {
+    annonce?: string | null;
+    onAnnonceVue: () => void;
+    onDemarrer: (p: Parcours) => void;
+    onReglages: () => void;
+    onCol: () => void;
+    onBalade: () => void;
+    onSorties: () => void;
+    onFiche: (p: Parcours) => void;
+  } = $props();
+
+  let sorties = $state<Sortie[]>([]);
 
   /** Une carte de « Mes parcours » : un exemple (préparé ou non) ou un parcours de l'utilisatrice. */
   interface Carte {
@@ -41,8 +57,19 @@
     for (const e of CATALOGUE) exemples[e.id] = await chargerParcours(e.id);
     const tous = await listerParcoursLocaux().catch(() => []);
     siens = tous.filter((p) => !ids.has(p.id)).sort((a, b) => b.prepare_le.localeCompare(a.prepare_le));
+    sorties = await listerSorties().catch(() => []);
   }
-  onMount(recharger);
+  onMount(() => {
+    recharger();
+    if (annonce) {
+      message = annonce;
+      setTimeout(() => {
+        if (message === annonce) message = null;
+        onAnnonceVue();
+      }, 3000);
+    }
+  });
+  const nbSorties = (id: string) => sorties.filter((s) => s.parcoursId === id).length;
 
   let cartes = $derived<Carte[]>([
     ...siens.map((p) => ({ id: p.id, nom: p.nom, sousTitre: p.sous_titre ?? '', parcours: p, exemple: null })),
@@ -161,6 +188,7 @@
           <button class="lien-fort" onclick={() => app.connecterCapteur()}>Connecter le capteur</button>
         {/if}
       </div>
+      <button class="bouton secondaire" onclick={onSorties}>Mes sorties</button>
       <button class="bouton secondaire" onclick={onReglages}>Réglages</button>
     </div>
   </header>
@@ -190,36 +218,50 @@
   <section class="grille">
     {#each cartes as c (c.id)}
       {@const p = c.parcours}
-      <button
-        class="carte"
-        class:a-preparer={!p}
-        onpointerdown={() => debutAppui(c)}
-        onpointerup={finAppui}
-        onpointerleave={finAppui}
-        onpointercancel={finAppui}
-        oncontextmenu={(e) => e.preventDefault()}
-        onclick={() => clic(c)}
-      >
-        <span class="photo">
-          {#if p?.vignette && CLE_GOOGLE}
-            <img src={urlVignette(p.vignette.pano, p.vignette.cap)} alt="" loading="lazy" />
-          {/if}
-          {#if p?.type === 'col'}<span class="badge">Col</span>{/if}
-        </span>
-        <span class="texte">
-          <span class="nom">{c.nom}</span>
-          {#if c.sousTitre}<span class="sous">{c.sousTitre}</span>{/if}
-          {#if enPreparation === c.id}
-            <span class="chiffres bleu">{progression || 'Préparation…'}</span>
-          {:else if p}
-            <span class="chiffres">{km(p.longueur_m)} km · {p.denivele_positif_m} m de montée</span>
-            {#if !p.version}<span class="petit">Préparé avec l'ancienne version : appui long pour repréparer</span>
-            {:else if p.avertissements?.length}<span class="petit">{p.avertissements[0]}</span>{/if}
-          {:else}
-            <span class="chiffres bleu">Préparer ce parcours</span>
-          {/if}
-        </span>
-      </button>
+      {@const meilleures = p ? classement(sorties, p.id).slice(0, 4) : []}
+      {@const n = p ? nbSorties(p.id) : 0}
+      <div class="carte" class:a-preparer={!p}>
+        <button
+          class="zone"
+          onpointerdown={() => debutAppui(c)}
+          onpointerup={finAppui}
+          onpointerleave={finAppui}
+          onpointercancel={finAppui}
+          oncontextmenu={(e) => e.preventDefault()}
+          onclick={() => clic(c)}
+        >
+          <span class="photo">
+            {#if p?.vignette && CLE_GOOGLE}
+              <img src={urlVignette(p.vignette.pano, p.vignette.cap)} alt="" loading="lazy" />
+            {/if}
+            {#if p?.type === 'col'}<span class="badge">Col</span>{/if}
+          </span>
+          <span class="texte">
+            <span class="nom">{c.nom}</span>
+            {#if c.sousTitre}<span class="sous">{c.sousTitre}</span>{/if}
+            {#if enPreparation === c.id}
+              <span class="chiffres bleu">{progression || 'Préparation…'}</span>
+            {:else if p}
+              <span class="chiffres">{km(p.longueur_m)} km · {p.denivele_positif_m} m de montée</span>
+              {#if !p.version}<span class="petit">Préparé avec l'ancienne version : appui long pour repréparer</span>
+              {:else if p.avertissements?.length}<span class="petit">{p.avertissements[0]}</span>{/if}
+            {:else}
+              <span class="chiffres bleu">Préparer ce parcours</span>
+            {/if}
+          </span>
+        </button>
+        {#if p && n}
+          <div class="perfs">
+            {#each meilleures as s, i (s.id)}
+              <span class="perf" class:meilleure={i === 0}>
+                {#if i === 0}<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-label="Meilleur temps"><path d="M12 2l3 6.9 7.5.6-5.7 4.9 1.8 7.4L12 17.8 5.4 21.8l1.8-7.4L1.5 9.5 9 8.9z"></path></svg>{/if}
+                {dateCourte(s.date)} · {dureeTexte(s.duree_s)}
+              </span>
+            {/each}
+            <button class="lien" onclick={() => onFiche(p)}>Voir {n > 1 ? `les ${n} sorties` : 'la sortie'}</button>
+          </div>
+        {/if}
+      </div>
     {/each}
   </section>
 </main>
@@ -278,10 +320,15 @@
   h2 { font-size: 26px; margin: 0; }
   .titre-liste span { color: var(--doux); font-size: 16px; }
   .grille { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 18px; }
-  .carte {
-    background: var(--carte); border-radius: 18px; padding: 0; overflow: hidden; text-align: left;
-    display: flex; flex-direction: column; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  .carte { background: var(--carte); border-radius: 18px; overflow: hidden; display: flex; flex-direction: column; }
+  .zone {
+    background: none; padding: 0; text-align: left; display: flex; flex-direction: column; flex: 1;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
   }
+  .perfs { display: flex; flex-direction: column; gap: 3px; padding: 0 16px 14px; font-size: 15px; }
+  .perf { color: var(--doux); display: flex; align-items: center; gap: 6px; }
+  .meilleure { color: #8ee0a8; font-weight: 700; }
+  .perfs .lien { align-self: flex-start; }
   .a-preparer { border: 2px dashed #3a4a58; background: #18212a; }
   .photo { position: relative; display: block; height: 150px; background: linear-gradient(160deg, #2f4f63, #1b242d); }
   .photo img { width: 100%; height: 100%; object-fit: cover; display: block; }

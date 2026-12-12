@@ -314,3 +314,70 @@ describe('recherche', () => {
     expect(insererEtape([depart, etape, arrivee], autre)).toEqual([depart, autre, etape, arrivee]);
   });
 });
+
+import { Compteur, classement, comparer, debutSemaine, estEnregistrable, totauxDepuis, type Sortie } from '../src/lib/sorties';
+import { construireSauvegarde, lireSauvegarde } from '../src/lib/sauvegarde';
+import { villagesAutour, SERVEURS_OVERPASS } from '../src/lib/recherche';
+
+const sortie = (id: string, duree_s: number, termine = true, date = '2026-12-10T10:00:00Z'): Sortie => ({
+  id, date, parcoursId: 'p', parcoursNom: 'P', parcoursLongueur_m: 10000, distance_m: termine ? 10000 : 4000,
+  duree_s, montee_m: 100, vitesseMoyenne_kmh: 15, cadenceMoyenne: 60, niveauMoyen: 4, termine
+});
+
+describe('sorties', () => {
+  it('seuil d’enregistrement : 1 km et 3 minutes', () => {
+    expect(estEnregistrable(1000, 180)).toBe(true);
+    expect(estEnregistrable(999, 600)).toBe(false);
+    expect(estEnregistrable(5000, 170)).toBe(false);
+  });
+  it('compteur : moyennes pondérées par le temps', () => {
+    const c = new Compteur();
+    c.ajouter(60, 250, 5, 60, 3);
+    c.ajouter(60, 150, -2, 40, 5);
+    const s = c.sortie({ id: 'p', nom: 'P', longueur_m: 400 }, true);
+    expect(s.distance_m).toBe(400);
+    expect(s.duree_s).toBe(120);
+    expect(s.montee_m).toBe(5);
+    expect(s.cadenceMoyenne).toBe(50);
+    expect(s.niveauMoyen).toBe(4);
+    expect(s.vitesseMoyenne_kmh).toBe(12);
+  });
+  it('classement, record et premier passage', () => {
+    const avant = [sortie('a', 3000), sortie('b', 2800), sortie('c', 900, false)];
+    expect(classement(avant, 'p').map((s) => s.id)).toEqual(['b', 'a']);
+    expect(comparer(sortie('d', 2600), avant)).toEqual({ type: 'record', gain_s: 200 });
+    expect(comparer(sortie('d', 2900), avant)).toEqual({ type: 'aucun' });
+    expect(comparer(sortie('d', 2900), [])).toEqual({ type: 'premier' });
+  });
+  it('totaux de la semaine', () => {
+    const lundi = debutSemaine(new Date(2026, 11, 12)); // samedi 12/12 → lundi 7/12
+    expect(lundi.getDate()).toBe(7);
+    const t = totauxDepuis([sortie('a', 100, true, '2026-12-08T10:00:00'), sortie('b', 100, true, '2026-12-01T10:00:00')], lundi);
+    expect(t).toEqual({ sorties: 1, distance_m: 10000, montee_m: 100 });
+  });
+});
+
+describe('sauvegarde', () => {
+  it('relit une sauvegarde et refuse un autre fichier', () => {
+    const s = construireSauvegarde({ ...R, zoomPhotos: 40 }, [], [sortie('a', 100)]);
+    const relue = lireSauvegarde(JSON.stringify(s));
+    expect(relue.sorties).toHaveLength(1);
+    expect(relue.reglages.zoomPhotos).toBe(40);
+    expect(() => lireSauvegarde('{"autre":1}')).toThrow(/pas une sauvegarde/);
+    expect(() => lireSauvegarde('pas du json')).toThrow(/pas une sauvegarde/);
+  });
+});
+
+describe('villages : serveurs de secours', () => {
+  it('passe au serveur suivant après une erreur 502', async () => {
+    const appels: string[] = [];
+    const faux = (async (url: string) => {
+      appels.push(url);
+      if (url === SERVEURS_OVERPASS[0]) return new Response('', { status: 502 });
+      return new Response(JSON.stringify({ elements: [{ lat: 44, lon: 5, tags: { name: 'Bédoin' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const v = await villagesAutour({ lat: 44.17, lng: 5.28 }, 30000, faux);
+    expect(v.map((x) => x.nom)).toEqual(['Bédoin']);
+    expect(appels).toEqual(SERVEURS_OVERPASS.slice(0, 2));
+  });
+});

@@ -78,4 +78,6 @@ Le numéro de version est celui de `package.json`. Chaque version testée a son 
 - **0.1** : prototype (parcours préparés, Street View, capteur de cadence, niveau conseillé). Retours : « Vélo Paysage – Retours de la version 0.1 » (Claude Docs).
 - **0.2** : recherche de cols (OpenStreetMap) et tracé de balades sur une carte, nouvel accueil avec photos, relief corrigé, photos Google uniquement, niveaux progressifs, transition sans flou, mini-carte, calibrage de l'effort (16 niveaux). Spec : « Vélo Paysage – Spec de la version 0.2 » (Claude Docs).
 
+- **0.3** : performances (sorties enregistrées, Mes sorties, fiche de parcours, records), sauvegarde et restauration, zoom et fondu réglables, déplacement libre en simulation, serveurs de secours pour la recherche des villages. Spec : « Vélo Paysage – Spec de la version 0.3 » (Claude Docs).
+
 Services utilisés par la 0.2, en plus de Google : Nominatim (recherche de lieux), Overpass (villages au pied des cols), OSRM vélo et voiture (itinéraires), Open-Meteo (altitudes). Tous gratuits, sans clé.

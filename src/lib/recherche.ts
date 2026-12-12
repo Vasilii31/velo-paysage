@@ -5,7 +5,14 @@ import { cap, distance, reechantillonner, type LatLng } from './geo';
 import { altitudesDe, calculerTrace, type Progression } from './preparation';
 
 const NOMINATIM = 'https://nominatim.openstreetmap.org';
-const OVERPASS = 'https://overpass-api.de/api/interpreter';
+// Serveurs Overpass publics, essayés l'un après l'autre (le premier est souvent saturé).
+export const SERVEURS_OVERPASS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+];
+const DELAI_OVERPASS_MS = 25_000;
 
 export interface Lieu extends LatLng {
   nom: string;
@@ -86,19 +93,69 @@ interface ElementOverpass {
   tags?: Record<string, string>;
 }
 
-/** Villages et bourgs dans un rayon donné autour d'un point. */
-export async function villagesAutour(centre: LatLng, rayonM: number): Promise<Lieu[]> {
+export const MESSAGE_SATURATION =
+  'Les serveurs de cartes sont saturés. Réessaie dans une minute, ou tape un village de départ ci-dessous.';
+
+/** Interroge les serveurs Overpass l'un après l'autre jusqu'à une réponse. */
+async function overpass(requete: string, fetchFn: typeof fetch = fetch): Promise<ElementOverpass[]> {
+  for (const serveur of SERVEURS_OVERPASS) {
+    const arret = new AbortController();
+    const minuterie = setTimeout(() => arret.abort(), DELAI_OVERPASS_MS);
+    try {
+      const rep = await fetchFn(serveur, {
+        method: 'POST',
+        body: 'data=' + encodeURIComponent(requete),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        signal: arret.signal
+      });
+      if (!rep.ok) continue; // 429, 502, 503, 504… : serveur suivant
+      const json = (await rep.json()) as { elements?: ElementOverpass[] };
+      if (json.elements) return json.elements;
+    } catch {
+      /* délai dépassé ou réseau : serveur suivant */
+    } finally {
+      clearTimeout(minuterie);
+    }
+  }
+  throw new Error('overpass');
+}
+
+/** Secours : villages et bourgs par Nominatim, dans un carré autour du point (moins complet). */
+async function villagesParNominatim(centre: LatLng, rayonM: number): Promise<Lieu[]> {
+  const dLat = rayonM / 111_000;
+  const dLng = rayonM / (111_000 * Math.cos((centre.lat * Math.PI) / 180));
+  const boite = [centre.lng - dLng, centre.lat + dLat, centre.lng + dLng, centre.lat - dLat].map((x) => x.toFixed(4)).join(',');
+  const lieux: Lieu[] = [];
+  for (const mot of ['village', 'town']) {
+    const res = (await nominatim(
+      `/search?q=${mot}&format=jsonv2&limit=50&bounded=1&viewbox=${boite}`
+    )) as ResultatNominatim[];
+    for (const r of res) {
+      if (r.category === 'place' && ['village', 'town'].includes(r.type ?? '')) {
+        lieux.push({ lat: +r.lat, lng: +r.lon, nom: r.name || r.display_name.split(',')[0], detail: '' });
+      }
+    }
+  }
+  return lieux;
+}
+
+/** Villages et bourgs dans un rayon donné autour d'un point (Overpass, sinon Nominatim). */
+export async function villagesAutour(centre: LatLng, rayonM: number, fetchFn: typeof fetch = fetch): Promise<Lieu[]> {
   const requete = `[out:json][timeout:25];node["place"~"^(village|town)$"](around:${rayonM},${centre.lat},${centre.lng});out body 200;`;
-  const rep = await fetch(OVERPASS, {
-    method: 'POST',
-    body: 'data=' + encodeURIComponent(requete),
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-  });
-  if (!rep.ok) throw new Error(`Recherche des villages impossible (${rep.status})`);
-  const json = (await rep.json()) as { elements: ElementOverpass[] };
-  return json.elements
-    .filter((e) => e.tags?.name)
-    .map((e) => ({ lat: e.lat, lng: e.lon, nom: e.tags!['name:fr'] ?? e.tags!.name, detail: '' }));
+  try {
+    const elements = await overpass(requete, fetchFn);
+    return elements
+      .filter((e) => e.tags?.name)
+      .map((e) => ({ lat: e.lat, lng: e.lon, nom: e.tags!['name:fr'] ?? e.tags!.name, detail: '' }));
+  } catch {
+    try {
+      const lieux = await villagesParNominatim(centre, rayonM);
+      if (lieux.length) return lieux;
+    } catch {
+      /* rien de plus à tenter */
+    }
+    throw new Error(MESSAGE_SATURATION);
+  }
 }
 
 // --- Versants d'un col ----------------------------------------------------------

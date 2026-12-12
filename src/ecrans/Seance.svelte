@@ -7,9 +7,11 @@
   import { trousDeCouverture, TROU_M } from '../lib/preparation';
   import { SourceSimulee } from '../lib/cadence';
   import { bip, chargerGoogleMaps, garderEcranAllume, libererEcran } from '../lib/appareil';
+  import { Compteur, comparer, ecartTexte, estEnregistrable, dureeTexte, type Sortie } from '../lib/sorties';
+  import { ecrireSorties, listerSorties } from '../lib/stockage';
   import { app } from '../etat.svelte';
 
-  let { parcours, onQuitter }: { parcours: Parcours; onQuitter: () => void } = $props();
+  let { parcours, onQuitter }: { parcours: Parcours; onQuitter: (message?: string) => void } = $props();
 
   // La séance porte sur un seul parcours : on lit sa valeur initiale volontairement.
   // svelte-ignore state_referenced_locally
@@ -18,7 +20,10 @@
   const reglages = app.reglages;
   const source = app.source();
   const simulee = source instanceof SourceSimulee ? source : null;
-  const annonceur = new Annonceur(pts, reglages);
+  let annonceur = new Annonceur(pts, reglages);
+  const compteur = new Compteur();
+  let bravo = $state<string | null>(null);
+  let enregistree = false;
   const total = P.longueur_m;
   const trous = trousDeCouverture(P, TROU_M);
 
@@ -48,8 +53,11 @@
     { div: null, pano: null, id: null, prete: false, depuis: 0 }
   ];
   let visible = $state(0);
-  let echelle = $state(1);
-  let enFondu = false;
+  let echelles = $state([1, 1]);
+  let enFondu = $state(false);
+  let ancien = -1; // emplacement qui s'efface pendant le fondu
+  const fondu = reglages.dureeFondu;
+  const zoomMax = reglages.zoomPhotos / 100;
 
   let d = $state(0);
   let v = $state(0);
@@ -61,8 +69,6 @@
   let capteurPerdu = $state(false);
   let termine = $state(false);
   let erreur = $state<string | null>(null);
-  let dureeActive = $state(0);
-  let montee = $state(0);
   let cadenceSimulee = $state(0);
   let trou = $state<{ de: number; a: number } | null>(null);
 
@@ -114,8 +120,27 @@
 
   function basculer() {
     enFondu = true;
+    ancien = visible;
     visible = 1 - visible;
-    setTimeout(() => (enFondu = false), 450);
+    setTimeout(() => {
+      enFondu = false;
+      ancien = -1;
+    }, fondu * 1000 + 50);
+  }
+
+  /** Zoom d'une photo selon la distance parcourue depuis son point (jusqu'à 1,5 fois l'amplitude). */
+  function zoomDe(id: string | null): number {
+    if (!id || zoomMax === 0) return 1;
+    const debut = pts[Math.max(0, idx(id))]?.d ?? 0;
+    let fin = debut + 12;
+    for (let i = Math.max(0, idx(id)) + 1; i < pts.length && pts[i].d - debut <= 60; i++) {
+      if (pts[i].pano && pts[i].pano !== id) {
+        fin = pts[i].d;
+        break;
+      }
+    }
+    const prog = Math.max(0, Math.min(1.5, (d - debut) / Math.max(5, fin - debut)));
+    return 1 + zoomMax * prog;
   }
 
   function majPanorama() {
@@ -137,12 +162,8 @@
       charger(1 - visible, cible); // le réseau traîne : on saute à la photo la plus proche
     }
 
-    // Léger zoom avant continu entre deux photos
-    const debut = pts[Math.max(0, idx(emp[visible].id))]?.d ?? 0;
-    const suite = panoSuivant(emp[visible].id ?? '');
-    const fin = suite ? pts[idx(suite)].d : debut + 12;
-    const prog = Math.max(0, Math.min(1, (d - debut) / Math.max(5, fin - debut)));
-    echelle = 1 + 0.12 * prog;
+    // Zoom avant continu ; pendant le fondu, l'ancienne photo continue de zoomer, la nouvelle part de 1.
+    echelles = [0, 1].map((k) => (k === visible || k === ancien ? zoomDe(emp[k].id) : 1));
   }
 
   function majCarte(force = false) {
@@ -215,16 +236,23 @@
 
     if (!termine && v > 0) {
       const avant = pts[indexA(pts, d)].alt;
+      const dAvant = d;
       d = Math.min(total, d + v * dt);
       const apres = pts[indexA(pts, d)].alt;
-      if (apres > avant) montee += apres - avant;
-      dureeActive += dt;
-      if (d >= total) termine = true;
+      compteur.ajouter(dt, d - dAvant, apres - avant, cadence, niveau);
+      if (d >= total) {
+        termine = true;
+        terminer();
+      }
     }
     majPanorama();
     majCarte();
     trou = trous.find((x) => d >= x.de && d < x.a) ?? null;
 
+    if (termine) {
+      annonce = null; // plus d'annonce une fois arrivé
+      return;
+    }
     const e = annonceur.maj(d, v, t);
     niveau = e.niveau;
     annonce = e.annonce;
@@ -281,6 +309,53 @@
     libererEcran();
   });
 
+  /** Enregistre la sortie (pas en simulation) ; renvoie le texte du résultat. */
+  async function enregistrer(fini: boolean): Promise<Sortie | null> {
+    if (enregistree || simulee || !estEnregistrable(compteur.distance, compteur.duree)) return null;
+    enregistree = true;
+    const s = compteur.sortie(P, fini);
+    try {
+      await ecrireSorties([s]);
+    } catch {
+      return null;
+    }
+    return s;
+  }
+
+  async function terminer() {
+    const precedentes = simulee ? [] : await listerSorties().catch(() => []);
+    const s = await enregistrer(true);
+    if (!s) {
+      bravo = simulee ? 'Mode simulation : sortie non enregistrée.' : null;
+      return;
+    }
+    const c = comparer(s, precedentes);
+    bravo =
+      c.type === 'record'
+        ? `Nouveau record ! ${ecartTexte(c.gain_s)} de mieux qu'avant.`
+        : c.type === 'premier'
+          ? 'Premier passage sur ce parcours.'
+          : 'Sortie enregistrée.';
+  }
+
+  async function quitter() {
+    if (termine) return onQuitter();
+    const s = await enregistrer(false);
+    onQuitter(s ? `${km(s.distance_m)} km en ${dureeTexte(s.duree_s)}, enregistré` : undefined);
+  }
+
+  // Simulation : se placer n'importe où sur le parcours (spec 0.3)
+  function allerA(dist: number) {
+    if (!simulee) return;
+    d = Math.max(0, Math.min(total - 1, dist));
+    termine = false;
+    annonceur = new Annonceur(pts, reglages); // niveau recalculé pour ce point, sans annonce
+  }
+  function toucherProfil(ev: MouseEvent) {
+    const r = (ev.currentTarget as SVGElement).getBoundingClientRect();
+    allerA(((ev.clientX - r.left) / r.width) * total);
+  }
+
   // Simulation au clavier : flèche haut / bas = ± 5 tr/min
   function clavier(ev: KeyboardEvent) {
     if (!simulee) return;
@@ -293,7 +368,7 @@
   let quitterEnCours = $state(false);
   function debutQuitter() {
     quitterEnCours = true;
-    appuiQuitter = setTimeout(onQuitter, 1000);
+    appuiQuitter = setTimeout(quitter, 1000);
   }
   function finQuitter() {
     quitterEnCours = false;
@@ -311,7 +386,8 @@
     <div
       class="panorama"
       class:visible={visible === k}
-      style:transform={visible === k ? `scale(${echelle})` : 'scale(1)'}
+      style:transform="scale({echelles[k]})"
+      style:transition="opacity {fondu}s ease"
       bind:this={emp[k].div}
     ></div>
   {/each}
@@ -343,8 +419,12 @@
   {:else if termine}
     <div class="message bravo">
       <h2>Bravo !</h2>
-      <p>{km(d)} km · {duree(dureeActive)} · {Math.round(montee)} m de montée</p>
-      <button class="bouton" onclick={onQuitter}>Retour</button>
+      <p>
+        {km(compteur.distance)} km · {duree(compteur.duree)} · {Math.round(compteur.montee)} m de montée ·
+        {Math.round((compteur.distance / Math.max(1, compteur.duree)) * 3.6)} km/h de moyenne
+      </p>
+      {#if bravo}<p class="record">{bravo}</p>{/if}
+      <button class="bouton" onclick={() => onQuitter()}>Retour</button>
     </div>
   {:else if capteurPerdu}
     <div class="message">Capteur déconnecté – reconnexion…</div>
@@ -370,7 +450,8 @@
       <div><span>{Math.round(cadence)}</span><small>tours/min</small></div>
       <div><span>{pente > 0 ? '+' : ''}{pente.toFixed(0)} %</span><small>pente</small></div>
     </div>
-    <svg class="profil" viewBox="0 0 {L} {H}" preserveAspectRatio="none" aria-label="Profil du parcours">
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <svg class="profil" class:cliquable={!!simulee} viewBox="0 0 {L} {H}" preserveAspectRatio="none" aria-label="Profil du parcours" onclick={toucherProfil}>
       {#each trous as tr (tr.de)}
         <rect x={xProfil(tr.de)} width={xProfil(tr.a - tr.de)} y="0" height={H} fill="rgba(160,170,180,0.18)" />
       {/each}
@@ -382,6 +463,8 @@
       <label class="simulation">
         Cadence simulée : {cadenceSimulee}
         <input type="range" min="0" max="100" step="5" bind:value={cadenceSimulee} />
+        <button class="saut" onclick={() => allerA(d - 1000)}>−1 km</button>
+        <button class="saut" onclick={() => allerA(d + 1000)}>+1 km</button>
       </label>
     {/if}
   </div>
@@ -448,4 +531,7 @@
   .profil { width: 100%; height: 9vh; margin-top: 6px; display: block; }
   .simulation { display: flex; gap: 12px; align-items: center; font-size: 16px; color: var(--doux); }
   .simulation input { flex: 1; }
+  .saut { background: rgba(255, 255, 255, 0.15); border-radius: 10px; padding: 8px 14px; font-size: 16px; }
+  .cliquable { cursor: pointer; }
+  .record { font-size: 4vh; font-weight: 700; color: #8ee0a8; }
 </style>

@@ -11,6 +11,8 @@ export interface Reglages {
   son: boolean;
   simulation: boolean; // cadence simulée par un curseur (tests sans capteur)
   miniCarte: boolean; // mini-carte affichée pendant la séance
+  zoomPhotos: number; // % de zoom avant entre deux photos (0 à 60)
+  dureeFondu: number; // secondes de fondu entre deux photos (0,3 à 2)
 }
 
 export const REGLAGES_DEFAUT: Reglages = {
@@ -23,13 +25,17 @@ export const REGLAGES_DEFAUT: Reglages = {
   delaiAnnonce: 10,
   son: true,
   simulation: false,
-  miniCarte: true
+  miniCarte: true,
+  zoomPhotos: 35,
+  dureeFondu: 1.2
 };
 
 export const BORNES = {
   nombreNiveaux: [4, 32],
   vitesseA60: [8, 25],
-  delaiAnnonce: [5, 20]
+  delaiAnnonce: [5, 20],
+  zoomPhotos: [0, 60],
+  dureeFondu: [0.3, 2]
 } as const;
 
 const CLE = 'velo.reglages.v2';
@@ -51,7 +57,9 @@ export function normaliser(r: Reglages): Reglages {
     delaiAnnonce: borner(Math.round(r.delaiAnnonce), ...BORNES.delaiAnnonce),
     son: !!r.son,
     simulation: !!r.simulation,
-    miniCarte: r.miniCarte !== false
+    miniCarte: r.miniCarte !== false,
+    zoomPhotos: borner(Math.round(r.zoomPhotos / 5) * 5, ...BORNES.zoomPhotos),
+    dureeFondu: borner(Math.round(r.dureeFondu * 10) / 10, ...BORNES.dureeFondu)
   };
 }
 
