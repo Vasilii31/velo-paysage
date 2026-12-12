@@ -144,12 +144,12 @@
     if (ev.key === 'ArrowDown') cadenceSimulee = Math.max(0, cadenceSimulee - 5);
   }
 
-  // « Quitter » : appui long de 2 s
+  // « Quitter » : appui long de 1 s (retour d'Olivier : 2 s, c'était trop long)
   let appuiQuitter: ReturnType<typeof setTimeout> | null = null;
   let quitterEnCours = $state(false);
   function debutQuitter() {
     quitterEnCours = true;
-    appuiQuitter = setTimeout(onQuitter, 2000);
+    appuiQuitter = setTimeout(onQuitter, 1000);
   }
   function finQuitter() {
     quitterEnCours = false;
@@ -169,6 +169,7 @@
     onpointerdown={debutQuitter}
     onpointerup={finQuitter}
     onpointerleave={finQuitter}
+    onpointercancel={finQuitter}
     oncontextmenu={(e) => e.preventDefault()}
   >
     Quitter <small>(rester appuyé)</small>
@@ -223,9 +224,9 @@
   .quitter {
     position: absolute; top: 16px; left: 16px; z-index: 2;
     background: rgba(0, 0, 0, 0.55); border-radius: 12px; padding: 10px 16px; font-size: 18px;
-    user-select: none; -webkit-user-select: none;
+    user-select: none; -webkit-user-select: none; touch-action: none; -webkit-touch-callout: none;
   }
-  .quitter.actif { background: var(--rouge); transition: background 2s; }
+  .quitter.actif { background: var(--rouge); transition: background 1s; }
   .quitter small { opacity: 0.7; }
   .niveau {
     position: absolute; top: 16px; right: 16px; z-index: 2;
