@@ -23,7 +23,7 @@ Commandes utiles : `npm test` (tests de la logique), `npm run check` (vérificat
 1. Sur [console.cloud.google.com](https://console.cloud.google.com), créer un projet « velo-paysage » et activer la facturation (carte bancaire).
 2. Activer deux APIs : **Maps JavaScript API** et **Street View Static API** (cette dernière sert aux métadonnées gratuites).
 3. Identifiants → Créer une clé d'API, puis la restreindre :
-   - Restriction d'application : *Sites web*, avec `http://localhost:5173/*` et l'adresse Cloudflare de l'app (`https://<nom>.pages.dev/*`).
+   - Restriction d'application : *Sites web*, avec `http://localhost:5173/*` et l'adresse Cloudflare de l'app (`https://velo-paysage.<compte>.workers.dev/*`).
    - Restriction d'API : seulement les deux APIs ci-dessus.
 4. Plafond de 10 € par mois :
    - Facturation → Budgets et alertes : budget de 10 €, alertes à 50 % et 100 %.
@@ -34,17 +34,17 @@ Commandes utiles : `npm test` (tests de la logique), `npm run check` (vérificat
 
 Dépôt privé `velo-paysage` sur le compte d'Olivier ; y pousser ce dossier.
 
-### 3. Cloudflare Pages
+### 3. Cloudflare Workers
 
-1. Sur [dash.cloudflare.com](https://dash.cloudflare.com) → Workers & Pages → Créer → Pages → Connecter à Git → choisir le dépôt.
-2. Préréglage : *Vite* (commande `npm run build`, dossier `dist`).
-3. Variables d'environnement : `VITE_GOOGLE_MAPS_KEY` = la clé Google.
-4. Chaque push sur `main` redéploie l'app.
+1. Sur [dash.cloudflare.com](https://dash.cloudflare.com) → Workers & Pages → Créer → importer le dépôt GitHub `velo-paysage`.
+2. Commande de build : `npm run build` ; commande de déploiement : `npx wrangler deploy` (la configuration est dans `wrangler.jsonc`).
+3. Settings → Build → Variables and secrets : ajouter `VITE_GOOGLE_MAPS_KEY` = la clé Google (variable de **build**, lue au moment de la compilation).
+4. Chaque push sur `main` redéploie l'app, à l'adresse `https://velo-paysage.<compte>.workers.dev`.
 
 ### 4. Cloudflare Access (accès réservé)
 
 1. Zero Trust (offre gratuite) → Access → Applications → Ajouter → *Self-hosted*.
-2. Domaine : l'adresse `*.pages.dev` du projet (et ses aperçus).
+2. Domaine : l'adresse `*.workers.dev` du projet (ou l'onglet Access du Worker).
 3. Politique « Autoriser » : les deux adresses e-mail (Olivier et sa mère), méthode de connexion *One-time PIN*.
 4. Durée de session : 1 mois.
 
