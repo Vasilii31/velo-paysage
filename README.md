@@ -70,3 +70,9 @@ Pour livrer un parcours avec l'app (et éviter de le préparer sur chaque appare
 | `src/lib/reglages.ts` | Réglages et sauvegarde locale |
 | `src/data/catalogue.ts` | Les 3 parcours du prototype |
 | `src/ecrans/*.svelte` | Accueil, séance, réglages |
+
+## Versions
+
+Le numéro de version est celui de `package.json`. Chaque version testée a son document de retours, qui sert à préparer la spec suivante.
+
+- **0.1** : prototype (parcours préparés, Street View, capteur de cadence, niveau conseillé). Retours : « Vélo Paysage – Retours de la version 0.1 » (Claude Docs).
