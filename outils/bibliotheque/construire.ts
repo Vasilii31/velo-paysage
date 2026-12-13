@@ -67,9 +67,9 @@ interface NoeudOsm {
   tags?: Record<string, string>;
 }
 
-async function overpass(requete: string): Promise<NoeudOsm[]> {
+async function overpass(requete: string, tours = 3): Promise<NoeudOsm[]> {
   let derniere: unknown;
-  for (let tour = 0; tour < 3; tour++) {
+  for (let tour = 0; tour < tours; tour++) {
     for (const serveur of OVERPASS) {
       try {
         const rep = await fetch(serveur, {
@@ -79,7 +79,14 @@ async function overpass(requete: string): Promise<NoeudOsm[]> {
           signal: AbortSignal.timeout(1_200_000)
         });
         if (!rep.ok) throw new Error(`${serveur} : ${rep.status}`);
-        return ((await rep.json()).elements ?? []) as NoeudOsm[];
+        const texte = await rep.text();
+        try {
+          return (JSON.parse(texte).elements ?? []) as NoeudOsm[];
+        } catch {
+          // Overpass répond parfois en XML (délai dépassé, mémoire, trop de requêtes)
+          const remarque = /<remark>([^<]*)<\/remark>|<p>([^<]*)<\/p>/i.exec(texte);
+          throw new Error(`${serveur} : réponse illisible ${(remarque?.[1] ?? remarque?.[2] ?? texte.slice(0, 120)).trim()}`);
+        }
       } catch (e) {
         derniere = e;
         console.warn('Overpass :', String(e));
@@ -103,10 +110,27 @@ out body;`;
 }
 
 /** Lieux habités d'une dalle de 1° × 1° (frontières comprises : un col frontalier a des villages des deux côtés). */
-export function requeteLieux(lat: number, lng: number): string {
+export function requeteLieux(lat: number, lng: number, taille = 1): string {
   return `[out:json][timeout:300];
-node[place~"^(city|town|village|hamlet)$"][name](${lat},${lng},${lat + 1},${lng + 1});
+node[place~"^(city|town|village|hamlet)$"][name](${lat},${lng},${lat + taille},${lng + taille});
 out body;`;
+}
+
+/** Lieux d'une dalle ; si Overpass n'y arrive pas, on la coupe en quatre (jusqu'à 1/4 de degré). */
+async function lieuxDeDalle(lat: number, lng: number, taille = 1): Promise<NoeudOsm[]> {
+  try {
+    await attendre(1500); // ménager les serveurs publics
+    return await overpass(requeteLieux(lat, lng, taille), taille > 0.25 ? 1 : 3);
+  } catch (e) {
+    if (taille <= 0.25) {
+      console.warn(`Lieux introuvables pour ${lat},${lng} (${taille}°) : ${String(e)}`);
+      return [];
+    }
+    const t = taille / 2;
+    const res: NoeudOsm[] = [];
+    for (const [a, b] of [[0, 0], [0, t], [t, 0], [t, t]]) res.push(...(await lieuxDeDalle(lat + a, lng + b, t)));
+    return res;
+  }
 }
 
 /** Dalles de 1° × 1° touchées par le rayon de recherche autour des cols. */
@@ -256,7 +280,7 @@ async function construirePays(pays: string, relief: Relief, cle: string | undefi
   const vus = new Set<number>();
   for (const d of dalles) {
     const [la, lo] = d.split(',').map(Number);
-    for (const n of await overpass(requeteLieux(la, lo))) if (!vus.has(n.id) && vus.add(n.id)) noeudsLieux.push(n);
+    for (const n of await lieuxDeDalle(la, lo)) if (!vus.has(n.id) && vus.add(n.id)) noeudsLieux.push(n);
   }
   const lieux = noeudsLieux.map(enLieu);
   const villages = noeudsLieux.filter((n) => n.tags!.place !== 'hamlet').map(enLieu);
