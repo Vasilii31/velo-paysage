@@ -8,6 +8,8 @@
 // outils/bibliotheque/donnees/<PAYS>.json, qui est enregistré régulièrement.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Relief } from './relief';
@@ -76,7 +78,7 @@ async function overpass(requete: string, tours = 3): Promise<NoeudOsm[]> {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': AGENT },
           body: 'data=' + encodeURIComponent(requete),
-          signal: AbortSignal.timeout(1_200_000)
+          signal: AbortSignal.timeout(400_000)
         });
         if (!rep.ok) throw new Error(`${serveur} : ${rep.status}`);
         const texte = await rep.text();
@@ -264,6 +266,59 @@ function ecrireDonnees(d: DonneesPays) {
   writeFileSync(join(DOSSIER_DONNEES, `${d.pays}.json`), JSON.stringify(d));
 }
 
+// --- Lieux habités par l'extrait OpenStreetMap du pays (Geofabrik + osmium) : bien plus fiable
+// que des centaines de requêtes Overpass. Les requêtes par dalles restent le secours.
+
+function osmiumDisponible(): boolean {
+  try {
+    execFileSync('osmium', ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Lit une sortie « geojsonseq » d'osmium : un point par ligne. */
+export function lireLieuxGeojson(texte: string): NoeudOsm[] {
+  const res: NoeudOsm[] = [];
+  for (const brut of texte.split('\n')) {
+    const ligne = brut.replace(/^\x1e/, '').trim();
+    if (!ligne) continue;
+    try {
+      const f = JSON.parse(ligne);
+      const [lon, lat] = f.geometry?.coordinates ?? [];
+      const id = Number(String(f.properties?.['@id'] ?? f.id ?? '').replace(/\D/g, ''));
+      if (typeof lat === 'number' && f.properties?.name) res.push({ id, lat, lon, tags: f.properties });
+    } catch {
+      /* ligne illisible */
+    }
+  }
+  return res;
+}
+
+async function lieuxGeofabrik(pays: string): Promise<NoeudOsm[] | null> {
+  if (!osmiumDisponible()) return null;
+  try {
+    const index = await (await fetch('https://download.geofabrik.de/index-v1-nogeom.json')).json();
+    const f = (index.features as { properties: Record<string, unknown> & { urls?: { pbf?: string } } }[]).find(
+      (x) => (x.properties['iso3166-1:alpha2'] as string[] | undefined)?.includes(pays) && x.properties.urls?.pbf
+    );
+    if (!f) return null;
+    const dossier = tmpdir();
+    const pbf = join(dossier, `${pays}.osm.pbf`);
+    const lieux = join(dossier, `${pays}-lieux.osm.pbf`);
+    const sortie = join(dossier, `${pays}-lieux.geojsonseq`);
+    console.log(`${pays} : téléchargement de l'extrait ${f.properties.urls!.pbf}`);
+    execFileSync('curl', ['-sfL', '--retry', '3', '-o', pbf, f.properties.urls!.pbf!], { stdio: 'inherit' });
+    execFileSync('osmium', ['tags-filter', pbf, 'n/place=city,town,village,hamlet', '-o', lieux, '--overwrite']);
+    execFileSync('osmium', ['export', lieux, '-f', 'geojsonseq', '-a', 'id', '-o', sortie, '--overwrite']);
+    return lireLieuxGeojson(readFileSync(sortie, 'utf8'));
+  } catch (e) {
+    console.warn(`${pays} : extrait Geofabrik indisponible (${String(e)}), secours par Overpass`);
+    return null;
+  }
+}
+
 const enLieu = (n: NoeudOsm): Lieu => ({ nom: n.tags!.name, detail: n.tags!.place ?? '', lat: n.lat, lng: n.lon });
 
 async function construirePays(pays: string, relief: Relief, cle: string | undefined, finAu: number): Promise<boolean> {
@@ -274,13 +329,17 @@ async function construirePays(pays: string, relief: Relief, cle: string | undefi
   }
   console.log(`${pays} : cols sur une route…`);
   const cols = await overpass(requeteCols(pays));
-  const dalles = dallesAutour(cols.filter((n) => !donnees.cols[`n${n.id}`]));
-  console.log(`${pays} : ${cols.length} cols. Lieux habités (${dalles.length} dalles)…`);
-  const noeudsLieux: NoeudOsm[] = [];
-  const vus = new Set<number>();
-  for (const d of dalles) {
-    const [la, lo] = d.split(',').map(Number);
-    for (const n of await lieuxDeDalle(la, lo)) if (!vus.has(n.id) && vus.add(n.id)) noeudsLieux.push(n);
+  console.log(`${pays} : ${cols.length} cols. Lieux habités…`);
+  let noeudsLieux = (await lieuxGeofabrik(pays)) ?? [];
+  if (!noeudsLieux.length) {
+    const dalles = dallesAutour(cols.filter((n) => !donnees.cols[`n${n.id}`]));
+    console.log(`${pays} : lieux par Overpass (${dalles.length} dalles)…`);
+    const vus = new Set<number>();
+    for (const d of dalles) {
+      if (Date.now() > finAu) break;
+      const [la, lo] = d.split(',').map(Number);
+      for (const n of await lieuxDeDalle(la, lo)) if (!vus.has(n.id) && vus.add(n.id)) noeudsLieux.push(n);
+    }
   }
   const lieux = noeudsLieux.map(enLieu);
   const villages = noeudsLieux.filter((n) => n.tags!.place !== 'hamlet').map(enLieu);

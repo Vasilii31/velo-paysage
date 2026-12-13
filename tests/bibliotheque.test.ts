@@ -120,3 +120,11 @@ describe('construction', () => {
     expect(dallesAutour([{ lat: 45.1, lon: 6.5 }]).sort()).toEqual(['44,6', '45,6']);
   });
 });
+
+import { lireLieuxGeojson } from '../outils/bibliotheque/construire';
+describe('lieux depuis l’extrait OpenStreetMap', () => {
+  it('lit la sortie geojsonseq d’osmium', () => {
+    const t = '\x1e{"type":"Feature","geometry":{"type":"Point","coordinates":[6.83,47.7]},"properties":{"@id":"n123","name":"Malvaux","place":"hamlet"}}\n\x1e{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"place":"village"}}\n';
+    expect(lireLieuxGeojson(t)).toEqual([{ id: 123, lat: 47.7, lon: 6.83, tags: { '@id': 'n123', name: 'Malvaux', place: 'hamlet' } }]);
+  });
+});

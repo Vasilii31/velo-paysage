@@ -32,6 +32,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Outils OpenStreetMap
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
       - name: Calcul des versants
         env:
           PAYS: ${{ inputs.pays }}
