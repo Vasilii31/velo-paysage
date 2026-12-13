@@ -1,0 +1,188 @@
+// Bibliothèque de cols (spec 0.4, § 2) : format des fichiers, difficulté, analyse d'une montée.
+// Ce module sert à l'app et au script de construction (outils/bibliotheque).
+
+import { distance, lisser, type LatLng } from './geo';
+
+export const VERSION_BIBLIOTHEQUE = 1;
+export const LONGUEUR_MIN_M = 3000;
+export const DENIVELE_MIN_BIBLIO_M = 150;
+export const COUVERTURE_MIN = 0.95;
+export const PAS_CONTROLE_SV_M = 200;
+export const TAILLE_TUILE = 1; // degrés
+
+/** Un col dans l'index : [id, nom, lat, lng, altitude, pays, difficulté max (FIETS), nombre de versants]. */
+export type LigneIndex = [string, string, number, number, number, string, number, number];
+
+export interface IndexBibliotheque {
+  version: number;
+  genere_le: string;
+  pays: string[]; // pays déjà construits
+  cols: LigneIndex[];
+}
+
+export interface ColBiblio {
+  id: string;
+  nom: string;
+  lat: number;
+  lng: number;
+  alt: number;
+  pays: string;
+  difficulte: number;
+  versants: number;
+}
+
+export interface VersantBiblio {
+  depart: string; // lieu habité le plus proche du pied
+  pied: LatLng;
+  alt_pied: number;
+  longueur_m: number;
+  denivele_m: number;
+  pente_moyenne: number; // %
+  pente_max: number; // % tenu sur 800 m
+  fiets: number;
+  trace: string; // polyligne encodée (Google), du pied au sommet, un point tous les 50 m environ
+  profil: number[]; // altitudes tous les 200 m, du pied au sommet
+  couverture: number | null; // part couverte par Street View (null : pas contrôlée)
+}
+
+/** Tuile : versants de chaque col dont le sommet est dans la tuile. */
+export type TuileBibliotheque = Record<string, VersantBiblio[]>;
+
+export const ligneVersCol = (l: LigneIndex): ColBiblio => ({
+  id: l[0],
+  nom: l[1],
+  lat: l[2],
+  lng: l[3],
+  alt: l[4],
+  pays: l[5],
+  difficulte: l[6],
+  versants: l[7]
+});
+
+export const cleTuile = (p: LatLng) =>
+  `${Math.floor(p.lat / TAILLE_TUILE) * TAILLE_TUILE}_${Math.floor(p.lng / TAILLE_TUILE) * TAILLE_TUILE}`;
+
+// --- Difficulté : indice FIETS (Fietsersbond) ----------------------------------
+
+/** FIETS = D² / (L × 10) + max(0, A − 1000) / 1000, D dénivelé (m), L longueur (m), A altitude du sommet (m). */
+export function fiets(denivele_m: number, longueur_m: number, altSommet: number): number {
+  if (longueur_m <= 0) return 0;
+  const v = (denivele_m * denivele_m) / (longueur_m * 10) + Math.max(0, altSommet - 1000) / 1000;
+  return Math.round(v * 10) / 10;
+}
+
+export type ClasseDifficulte = 'Facile' | 'Moyen' | 'Difficile' | 'Très difficile';
+export function classeDifficulte(f: number): ClasseDifficulte {
+  if (f < 2) return 'Facile';
+  if (f < 4) return 'Moyen';
+  if (f < 7) return 'Difficile';
+  return 'Très difficile';
+}
+export const COULEURS_DIFFICULTE: Record<ClasseDifficulte, string> = {
+  Facile: '#3fa564',
+  Moyen: '#e0b020',
+  Difficile: '#e07020',
+  'Très difficile': '#c8323c'
+};
+
+// --- Polyligne encodée (algorithme Google, précision 1e-5) ----------------------
+
+export function encoderPolyligne(points: LatLng[]): string {
+  let res = '';
+  let pLat = 0;
+  let pLng = 0;
+  const enc = (v: number) => {
+    let x = v < 0 ? ~(v << 1) : v << 1;
+    let s = '';
+    while (x >= 0x20) {
+      s += String.fromCharCode((0x20 | (x & 0x1f)) + 63);
+      x >>= 5;
+    }
+    return s + String.fromCharCode(x + 63);
+  };
+  for (const p of points) {
+    const lat = Math.round(p.lat * 1e5);
+    const lng = Math.round(p.lng * 1e5);
+    res += enc(lat - pLat) + enc(lng - pLng);
+    pLat = lat;
+    pLng = lng;
+  }
+  return res;
+}
+
+export function decoderPolyligne(s: string): LatLng[] {
+  const res: LatLng[] = [];
+  let i = 0;
+  let lat = 0;
+  let lng = 0;
+  const dec = () => {
+    let r = 0;
+    let dec = 0;
+    let b: number;
+    do {
+      b = s.charCodeAt(i++) - 63;
+      r |= (b & 0x1f) << dec;
+      dec += 5;
+    } while (b >= 0x20);
+    return r & 1 ? ~(r >> 1) : r >> 1;
+  };
+  while (i < s.length) {
+    lat += dec();
+    lng += dec();
+    res.push({ lat: lat / 1e5, lng: lng / 1e5 });
+  }
+  return res;
+}
+
+// --- Analyse d'une montée ------------------------------------------------------
+
+export interface Analyse {
+  debut: number; // indice du pied dans les échantillons
+  longueur_m: number;
+  denivele_m: number;
+  pente_moyenne: number;
+  pente_max: number;
+}
+
+/**
+ * Sur un itinéraire qui finit au sommet (échantillons réguliers, `pas` mètres), trouve le pied :
+ * le point le plus bas de l'itinéraire avant le sommet. Altitudes lissées sur 200 m.
+ */
+export function analyserMontee(altitudes: number[], pas: number): Analyse {
+  const alt = lisser(altitudes, pas, 200);
+  let debut = 0;
+  for (let i = 1; i < alt.length; i++) if (alt[i] <= alt[debut]) debut = i;
+  // Le dernier point le plus bas avant le sommet (en cas d'égalité, le plus proche du sommet).
+  const fin = alt.length - 1;
+  const longueur = (fin - debut) * pas;
+  let denivele = 0;
+  for (let i = debut + 1; i <= fin; i++) denivele += Math.max(0, alt[i] - alt[i - 1]);
+  const n = Math.max(1, Math.round(800 / pas));
+  let max = 0;
+  for (let i = debut; i + n <= fin; i++) max = Math.max(max, ((alt[i + n] - alt[i]) / (n * pas)) * 100);
+  if (fin - debut < n && longueur > 0) max = ((alt[fin] - alt[debut]) / longueur) * 100;
+  return {
+    debut,
+    longueur_m: Math.round(longueur),
+    denivele_m: Math.round(denivele),
+    pente_moyenne: longueur > 0 ? Math.round(((alt[fin] - alt[debut]) / longueur) * 1000) / 10 : 0,
+    pente_max: Math.round(max * 10) / 10
+  };
+}
+
+export const garderVersant = (a: Pick<Analyse, 'longueur_m' | 'denivele_m'>) =>
+  a.longueur_m >= LONGUEUR_MIN_M && a.denivele_m >= DENIVELE_MIN_BIBLIO_M;
+
+/** Lieu habité le plus proche d'un point, parmi une liste. */
+export function plusProche<T extends LatLng>(p: LatLng, lieux: T[]): T | null {
+  let best: T | null = null;
+  let dmin = Infinity;
+  for (const l of lieux) {
+    const d = distance(p, l);
+    if (d < dmin) {
+      dmin = d;
+      best = l;
+    }
+  }
+  return best;
+}

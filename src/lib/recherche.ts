@@ -180,11 +180,11 @@ export const PAS_ESTIMATION_M = 400; // altitudes espacées pour estimer une mon
  * Parmi des villages (avec leur altitude), garde le plus proche par direction autour du col,
  * au moins 300 m plus bas. Renvoie au plus `max` candidats, les plus proches d'abord.
  */
-export function candidatsParDirection(sommet: Lieu, villages: Lieu[], max = 6): Lieu[] {
+export function candidatsParDirection(sommet: Lieu, villages: Lieu[], max = 6, deniveleMin = DENIVELE_MIN_M): Lieu[] {
   const altSommet = sommet.altitude ?? -Infinity;
   const parSecteur = new Map<number, Lieu & { dist: number }>();
   for (const v of villages) {
-    if (v.altitude === undefined || altSommet - v.altitude < DENIVELE_MIN_M) continue;
+    if (v.altitude === undefined || altSommet - v.altitude < deniveleMin) continue;
     const secteur = Math.floor(((cap(sommet, v) + 360 / SECTEURS / 2) % 360) / (360 / SECTEURS));
     const dist = distance(sommet, v);
     const actuel = parSecteur.get(secteur);

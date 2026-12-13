@@ -1,0 +1,55 @@
+# Construction de la bibliothèque de cols (spec 0.4, § 2), lancée à la main depuis l'onglet Actions.
+# Les données de chaque pays sont enregistrées au fil du calcul : un pays inachevé reprend au lancement suivant.
+name: Bibliothèque de cols
+
+on:
+  workflow_dispatch:
+    inputs:
+      pays:
+        description: "Pays (codes séparés par des virgules, ou EUROPE, MONDE)"
+        required: true
+        default: "FR"
+      duree_max:
+        description: "Minutes de calcul au maximum"
+        required: true
+        default: "320"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bibliotheque
+  cancel-in-progress: false
+
+jobs:
+  construire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Calcul des versants
+        env:
+          PAYS: ${{ inputs.pays }}
+          DUREE_MAX: ${{ inputs.duree_max }}
+          GOOGLE_MAPS_KEY: ${{ secrets.GOOGLE_MAPS_KEY }}
+        run: npx tsx outils/bibliotheque/construire.ts --pays "$PAYS" --duree-max "$DUREE_MAX"
+      - name: Assemblage des fichiers de l'app
+        if: always()
+        run: npx tsx outils/bibliotheque/assembler.ts
+      - name: Enregistrement
+        if: always()
+        env:
+          PAYS: ${{ inputs.pays }}
+        run: |
+          git config user.name "bibliotheque-velo"
+          git config user.email "actions@users.noreply.github.com"
+          git add outils/bibliotheque/donnees public/bibliotheque
+          git diff --cached --quiet && exit 0
+          git commit -m "Bibliothèque de cols : $PAYS"
+          for i in 1 2 3; do git pull --rebase && git push && exit 0; sleep 10; done
+          exit 1
