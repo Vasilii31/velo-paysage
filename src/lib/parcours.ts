@@ -26,6 +26,9 @@ export interface Parcours {
   vignette?: { i: number; pano: string; cap: number } | null; // photo de la carte d'accueil
   avertissements?: string[];
   pente_max?: number; // pente la plus raide tenue sur 100 m, en %
+  // Ajouts de la 0.4
+  colId?: string; // col de la bibliothèque monté par ce parcours
+  aller_retour?: boolean;
 }
 
 export const VERSION_PARCOURS = 2;

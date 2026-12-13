@@ -80,4 +80,10 @@ Le numéro de version est celui de `package.json`. Chaque version testée a son 
 
 - **0.3** : performances (sorties enregistrées, Mes sorties, fiche de parcours, records), sauvegarde et restauration, zoom et fondu réglables, déplacement libre en simulation, serveurs de secours pour la recherche des villages. Spec : « Vélo Paysage – Spec de la version 0.3 » (Claude Docs).
 
+- **0.4** : accueil en carte avec menu, bibliothèque mondiale de cols construite à partir d'OpenStreetMap (versants, difficulté FIETS), sortie composée selon une distance voulue (villages de départ, aller-retour, boucles par un autre versant), favoris et cols déjà faits, photos préchargées selon la vitesse et affichées seulement nettes, performances fictives en simulation. Spec : « Spec 0.4 » (Claude Docs).
+
+### Bibliothèque de cols
+
+Construite hors de l'app par `outils/bibliotheque/construire.ts`, lancé depuis l'onglet Actions (workflow « Bibliothèque de cols », pays au choix, ou EUROPE, MONDE). Sources : OpenStreetMap (cols sur une route goudronnée, lieux habités), OSRM (itinéraires), relief Copernicus GLO-30 (© DLR e.V. 2010-2014 et © Airbus Defence and Space GmbH 2014-2018, fourni dans le cadre de COPERNICUS par l'Union européenne et l'ESA), métadonnées Street View si le secret `GOOGLE_MAPS_KEY` est défini dans le dépôt. Les résultats sont dans `outils/bibliotheque/donnees/` (reprise possible) et `public/bibliotheque/` (fichiers lus par l'app). `controle.ts` compare la bibliothèque à une liste de contrôle locale.
+
 Services utilisés par la 0.2, en plus de Google : Nominatim (recherche de lieux), Overpass (villages au pied des cols), OSRM vélo et voiture (itinéraires), Open-Meteo (altitudes). Tous gratuits, sans clé.

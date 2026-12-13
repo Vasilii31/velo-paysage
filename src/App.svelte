@@ -1,21 +1,36 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Accueil from './ecrans/Accueil.svelte';
+  import MesParcours from './ecrans/MesParcours.svelte';
   import Seance from './ecrans/Seance.svelte';
   import ReglagesEcran from './ecrans/Reglages.svelte';
   import Calibrage from './ecrans/Calibrage.svelte';
-  import Col from './ecrans/Col.svelte';
   import Balade from './ecrans/Balade.svelte';
   import Sorties from './ecrans/Sorties.svelte';
   import FicheParcours from './ecrans/FicheParcours.svelte';
+  import Bibliotheque from './ecrans/Bibliotheque.svelte';
+  import Favoris from './ecrans/Favoris.svelte';
   import type { Parcours } from './lib/parcours';
+  import type { ColBiblio } from './lib/bibliotheque';
   import { app } from './etat.svelte';
   import { demanderStockagePersistant } from './lib/stockage';
 
-  type Ecran = 'accueil' | 'seance' | 'reglages' | 'calibrage' | 'col' | 'balade' | 'sorties' | 'fiche';
+  type Ecran =
+    | 'accueil'
+    | 'parcours'
+    | 'bibliotheque'
+    | 'favoris'
+    | 'seance'
+    | 'reglages'
+    | 'calibrage'
+    | 'balade'
+    | 'sorties'
+    | 'fiche';
   let ecran = $state<Ecran>('accueil');
   let parcours = $state<Parcours | null>(null);
   let annonceAccueil = $state<string | null>(null);
+  let colAOuvrir = $state<ColBiblio | null>(null);
+  let retourFiche = $state<Ecran>('parcours');
 
   onMount(() => {
     demanderStockagePersistant();
@@ -27,6 +42,10 @@
     parcours = p;
     ecran = 'seance';
   };
+  const ouvrirCol = (c: ColBiblio) => {
+    colAOuvrir = c;
+    ecran = 'accueil';
+  };
 </script>
 
 {#if ecran === 'seance' && parcours}
@@ -37,16 +56,28 @@
       ecran = 'accueil';
     }}
   />
+{:else if ecran === 'parcours'}
+  <MesParcours
+    onRetour={accueil}
+    onDemarrer={demarrer}
+    onFiche={(p) => {
+      parcours = p;
+      retourFiche = 'parcours';
+      ecran = 'fiche';
+    }}
+  />
+{:else if ecran === 'bibliotheque'}
+  <Bibliotheque onRetour={accueil} onOuvrir={ouvrirCol} />
+{:else if ecran === 'favoris'}
+  <Favoris onRetour={accueil} onOuvrir={ouvrirCol} />
 {:else if ecran === 'sorties'}
   <Sorties onRetour={accueil} />
 {:else if ecran === 'fiche' && parcours}
-  <FicheParcours {parcours} onRetour={accueil} onRouler={demarrer} />
+  <FicheParcours {parcours} onRetour={() => (ecran = retourFiche)} onRouler={demarrer} />
 {:else if ecran === 'reglages'}
   <ReglagesEcran onRetour={accueil} onCalibrer={() => (ecran = 'calibrage')} />
 {:else if ecran === 'calibrage'}
   <Calibrage onRetour={() => (ecran = 'reglages')} />
-{:else if ecran === 'col'}
-  <Col onRetour={accueil} />
 {:else if ecran === 'balade'}
   <Balade onRetour={accueil} />
 {:else}
@@ -54,13 +85,8 @@
     annonce={annonceAccueil}
     onAnnonceVue={() => (annonceAccueil = null)}
     onDemarrer={demarrer}
-    onSorties={() => (ecran = 'sorties')}
-    onFiche={(p) => {
-      parcours = p;
-      ecran = 'fiche';
-    }}
-    onReglages={() => (ecran = 'reglages')}
-    onCol={() => (ecran = 'col')}
-    onBalade={() => (ecran = 'balade')}
+    onAller={(d) => (ecran = d === 'sorties' ? 'sorties' : d)}
+    {colAOuvrir}
+    onColOuvert={() => (colAOuvrir = null)}
   />
 {/if}

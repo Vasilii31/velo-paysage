@@ -30,3 +30,6 @@ button {
 }
 .bouton.secondaire { background: #2c3843; }
 .bouton:disabled { opacity: 0.5; }
+
+/* Performances fictives (spec 0.4, § 6) */
+.fictive { color: #9aa6b1; font-style: italic; font-weight: 400; font-size: 0.9em; }

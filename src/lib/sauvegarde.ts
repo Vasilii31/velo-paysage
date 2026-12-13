@@ -3,20 +3,36 @@
 import type { Parcours } from './parcours';
 import { normaliser, REGLAGES_DEFAUT, type Reglages } from './reglages';
 import type { Sortie } from './sorties';
+import { MARQUES_VIDES, normaliserMarques, type MarquesCols } from './cols';
 
 export const FORMAT = 'velo-paysage-sauvegarde';
 
 export interface Sauvegarde {
   format: typeof FORMAT;
-  version: 1;
+  version: 2; // 2 depuis la 0.4 (favoris et cols faits) ; la version 1 se relit toujours
   date: string;
   reglages: Reglages;
   parcours: Parcours[];
   sorties: Sortie[];
+  cols: MarquesCols;
 }
 
-export function construireSauvegarde(reglages: Reglages, parcours: Parcours[], sorties: Sortie[]): Sauvegarde {
-  return { format: FORMAT, version: 1, date: new Date().toISOString(), reglages, parcours, sorties };
+export function construireSauvegarde(
+  reglages: Reglages,
+  parcours: Parcours[],
+  sorties: Sortie[],
+  cols: MarquesCols = MARQUES_VIDES
+): Sauvegarde {
+  // Les performances fictives ne sont jamais sauvegardées (spec 0.4, § 6).
+  return {
+    format: FORMAT,
+    version: 2,
+    date: new Date().toISOString(),
+    reglages,
+    parcours,
+    sorties: sorties.filter((s) => !s.fictive),
+    cols
+  };
 }
 
 export function nomFichier(jour = new Date()): string {
@@ -35,10 +51,11 @@ export function lireSauvegarde(texte: string): Sauvegarde {
   if (json?.format !== FORMAT) throw new Error("Ce fichier n'est pas une sauvegarde de Vélo Paysage.");
   return {
     format: FORMAT,
-    version: 1,
+    version: 2,
     date: json.date ?? '',
     reglages: normaliser({ ...REGLAGES_DEFAUT, ...(json.reglages ?? {}) }),
     parcours: Array.isArray(json.parcours) ? json.parcours.filter((p) => p?.id && Array.isArray(p.points)) : [],
-    sorties: Array.isArray(json.sorties) ? json.sorties.filter((s) => s?.id && s.parcoursId) : []
+    sorties: Array.isArray(json.sorties) ? json.sorties.filter((s) => s?.id && s.parcoursId && !s.fictive) : [],
+    cols: normaliserMarques(json.cols)
   };
 }

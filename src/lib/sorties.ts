@@ -13,7 +13,12 @@ export interface Sortie {
   cadenceMoyenne: number;
   niveauMoyen: number;
   termine: boolean;
+  fictive?: boolean; // performance inventée pour tester l'affichage (spec 0.4, § 6)
 }
+
+import type { Parcours } from './parcours';
+import type { Reglages } from './reglages';
+import { vitesse } from './effort';
 
 export const DISTANCE_MIN_M = 1000;
 export const DUREE_MIN_S = 180;
@@ -123,3 +128,47 @@ export function ecartTexte(s: number): string {
 
 export const dateCourte = (iso: string) =>
   new Date(iso).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
+
+// --- Performances fictives (spec 0.4, § 6) -------------------------------------
+
+export const FICTIVES_PAR_PARCOURS = 6;
+export const FICTIVES_JOURS = 60;
+
+/** Temps de pédalage estimé d'un parcours à une cadence donnée, avec les réglages de vitesse. */
+export function tempsEstime(p: Parcours, r: Reglages, cadence = 65): number {
+  let t = 0;
+  for (let i = 1; i < p.points.length; i++) {
+    const dd = p.points[i].d - p.points[i - 1].d;
+    t += dd / Math.max(0.5, vitesse(cadence, p.points[i].pente, r));
+  }
+  return t;
+}
+
+/** 6 sorties terminées par parcours, sur les 2 derniers mois, à ± 15 % du temps estimé. */
+export function genererFictives(liste: Parcours[], r: Reglages, maintenant = new Date(), alea = Math.random): Sortie[] {
+  const res: Sortie[] = [];
+  for (const p of liste) {
+    if (!p.points?.length) continue;
+    const base = tempsEstime(p, r);
+    for (let k = 0; k < FICTIVES_PAR_PARCOURS; k++) {
+      const date = new Date(maintenant.getTime() - alea() * FICTIVES_JOURS * 86400e3);
+      const duree = Math.round(base * (0.85 + alea() * 0.3));
+      res.push({
+        id: `fictive-${p.id}-${k}-${Math.round(alea() * 1e6)}`,
+        date: date.toISOString(),
+        parcoursId: p.id,
+        parcoursNom: p.nom,
+        parcoursLongueur_m: p.longueur_m,
+        distance_m: Math.round(p.longueur_m),
+        duree_s: duree,
+        montee_m: Math.round(p.denivele_positif_m),
+        vitesseMoyenne_kmh: Math.round((p.longueur_m / duree) * 36) / 10,
+        cadenceMoyenne: Math.round(60 + alea() * 12),
+        niveauMoyen: Math.round((r.niveauPlat + 1 + alea() * 2) * 10) / 10,
+        termine: true,
+        fictive: true
+      });
+    }
+  }
+  return res;
+}

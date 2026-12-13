@@ -46,7 +46,7 @@
       <li class:meilleure={i === 0}>
         <span class="rang">{i + 1}</span>
         <span class="temps">{dureeTexte(s.duree_s)}</span>
-        <span>{date(s.date)}</span>
+        <span>{date(s.date)}{#if s.fictive}<em class="fictive"> fictive</em>{/if}</span>
         <span>{s.vitesseMoyenne_kmh.toLocaleString('fr-FR')} km/h · {s.cadenceMoyenne} tr/min · niveau {s.niveauMoyen.toLocaleString('fr-FR')}</span>
       </li>
     {/each}

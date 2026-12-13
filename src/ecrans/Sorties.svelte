@@ -42,7 +42,7 @@
       <li>
         <div>
           <strong>{s.parcoursNom}</strong>
-          <span class="date">{date(s.date)}</span>
+          <span class="date">{date(s.date)}{#if s.fictive}<em class="fictive"> fictive</em>{/if}</span>
         </div>
         <div class="chiffres">
           {#if s.termine}<span class="fini">Terminé</span>{:else}<span>{km(s.distance_m)} km sur {km(s.parcoursLongueur_m)}</span>{/if}

@@ -59,7 +59,7 @@ describe('bibliothèque', () => {
       { pays: 'CH', maj: '', termine: false, cols: { n1: { nom: "Ballon d'Alsace", lat: 47.82, lng: 6.83, alt: 1171, versants: [v] } } }
     ]);
     expect(index.cols).toHaveLength(1);
-    expect(ligneVersCol(index.cols[0])).toMatchObject({ id: 'n1', pays: 'FR', difficulte: 3.5, versants: 1 });
+    expect(ligneVersCol(index.cols[0])).toMatchObject({ id: "n1", pays: "FR", difficulte: 3.5, versants: 1, longueur_max_m: 12400 });
     expect(Object.keys(tuiles)).toEqual(['47_6']);
   });
   it('contrôle : noms rapprochés malgré les articles et les accents', () => {
@@ -71,5 +71,52 @@ describe('bibliothèque', () => {
     const q = requeteCols('FR');
     expect(q).toContain('area["ISO3166-1"="FR"]');
     expect(q).toContain('node.p(w.w)');
+  });
+});
+
+import {
+  approcheVoulue,
+  choisirCandidats,
+  ecartRelatif,
+  longueur,
+  passeParLeCol,
+  pointsDePassage,
+  totalSortie
+} from '../src/lib/composition';
+
+describe('composition de la sortie', () => {
+  it('approche voulue : 70 km avec une montée de 12 km', () => {
+    expect(approcheVoulue(70000, 12000, false)).toBe(58000);
+    expect(approcheVoulue(70000, 12000, true)).toBe(23000); // 2 × (23 + 12) = 70
+    expect(totalSortie(23000, 12000, true)).toBe(70000);
+    expect(ecartRelatif(77000, 70000)).toBeCloseTo(0.1);
+  });
+  it('villages candidats : à vol d’oiseau entre 55 et 95 % de l’approche, un par direction', () => {
+    const pied = { lat: 45, lng: 6 };
+    const a = (dLat: number, dLng: number, nom: string) => ({ nom, detail: '', lat: 45 + dLat, lng: 6 + dLng });
+    const lieux = [
+      a(0.09, 0, 'Nord 10 km'), // 10 km : trop près pour 20 km d'approche (< 11 km)
+      a(0.135, 0, 'Nord 15 km'),
+      a(0.14, 0, 'Nord 15,5 km'),
+      a(-0.135, 0, 'Sud 15 km'),
+      a(0, 0.3, 'Est 23 km') // trop loin (> 19 km)
+    ];
+    const c = choisirCandidats(pied, lieux, 20000);
+    expect(c.map((l) => l.nom).sort()).toEqual(['Nord 15 km', 'Sud 15 km']);
+  });
+  it('points de passage tous les 2 km, et approche qui passe par le col', () => {
+    const trace = Array.from({ length: 101 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // ≈ 10 km
+    expect(longueur(trace)).toBeCloseTo(10007, -2);
+    expect(pointsDePassage(trace)).toHaveLength(5);
+    expect(passeParLeCol(trace, { lat: 45.045, lng: 6.002 })).toBe(true);
+    expect(passeParLeCol(trace, { lat: 45.045, lng: 6.02 })).toBe(false);
+  });
+});
+
+import { dallesAutour } from '../outils/bibliotheque/construire';
+describe('construction', () => {
+  it('dalles de lieux autour des cols, voisines comprises près d’un bord', () => {
+    expect(dallesAutour([{ lat: 45.5, lon: 6.5 }]).sort()).toEqual(['45,6']);
+    expect(dallesAutour([{ lat: 45.1, lon: 6.5 }]).sort()).toEqual(['44,6', '45,6']);
   });
 });

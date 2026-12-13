@@ -8,8 +8,10 @@
     ecrireSorties,
     listerParcoursLocaux,
     listerSorties,
+    supprimerSortiesFictives,
     supprimerToutesLesSorties
   } from '../lib/stockage';
+  import { genererFictives } from '../lib/sorties';
 
   let { onRetour, onCalibrer }: { onRetour: () => void; onCalibrer: () => void } = $props();
 
@@ -30,7 +32,12 @@
   let fichier: HTMLInputElement;
 
   async function sauvegarder() {
-    const s = construireSauvegarde($state.snapshot(app.reglages), await listerParcoursLocaux(), await listerSorties());
+    const s = construireSauvegarde(
+      $state.snapshot(app.reglages),
+      await listerParcoursLocaux(),
+      await listerSorties(),
+      $state.snapshot(app.marques)
+    );
     const url = URL.createObjectURL(new Blob([JSON.stringify(s)], { type: 'application/json' }));
     const a = document.createElement('a');
     a.href = url;
@@ -48,6 +55,10 @@
       await ecrireParcoursPlusieurs(s.parcours);
       await ecrireSorties(s.sorties);
       app.majReglages(s.reglages);
+      app.majMarques({
+        favoris: [...new Set([...app.marques.favoris, ...s.cols.favoris])],
+        faits: [...new Set([...app.marques.faits, ...s.cols.faits])]
+      });
       messageDonnees = `Sauvegarde restaurée : ${s.sorties.length} sortie(s), ${s.parcours.length} parcours et les réglages.`;
     } catch (e) {
       messageDonnees = e instanceof Error ? e.message : String(e);
@@ -63,6 +74,16 @@
     await supprimerToutesLesSorties();
     messageDonnees = 'Toutes les performances ont été supprimées.';
     confirmerSuppression = null;
+  }
+
+  async function creerFictives() {
+    const s = genererFictives(await listerParcoursLocaux(), $state.snapshot(app.reglages));
+    await ecrireSorties(s);
+    messageDonnees = s.length ? `${s.length} performances fictives créées.` : 'Aucun parcours préparé : rien à créer.';
+  }
+  async function effacerFictives() {
+    const n = await supprimerSortiesFictives();
+    messageDonnees = n ? `${n} performances fictives supprimées. Les vraies sont intactes.` : 'Aucune performance fictive.';
   }
 
   function changer(cle: CleNum, delta: number) {
@@ -112,6 +133,18 @@
   {/each}
 
   <div class="ligne">
+    <div class="texte">
+      <strong>Photos préchargées</strong>
+      <small>Photos chargées d'avance pour qu'elles soient nettes. À baisser si l'appareil rame.</small>
+    </div>
+    <div class="commande">
+      <button class="rond" aria-label="Moins" onclick={() => app.majReglages({ ...app.reglages, photosAvance: (app.reglages.photosAvance + 3) % 4 })}>−</button>
+      <span class="valeur">{app.reglages.photosAvance === 0 ? 'Auto' : app.reglages.photosAvance}</span>
+      <button class="rond" aria-label="Plus" onclick={() => app.majReglages({ ...app.reglages, photosAvance: (app.reglages.photosAvance + 1) % 4 })}>+</button>
+    </div>
+  </div>
+
+  <div class="ligne">
     <div class="texte"><strong>Son des annonces</strong><small>Un bip doux au changement de niveau</small></div>
     <button class="bouton" class:secondaire={!app.reglages.son} onclick={() => basculer('son')}>
       {app.reglages.son ? 'Activé' : 'Coupé'}
@@ -131,6 +164,18 @@
       {app.reglages.simulation ? 'Activé' : 'Coupé'}
     </button>
   </div>
+  {#if app.reglages.simulation}
+    <div class="ligne">
+      <div class="texte">
+        <strong>Performances fictives</strong>
+        <small>6 sorties inventées par parcours, pour voir l'affichage. Marquées « fictive », jamais sauvegardées.</small>
+      </div>
+      <div class="donnees">
+        <button class="bouton secondaire" onclick={creerFictives}>Générer</button>
+        <button class="bouton secondaire" onclick={effacerFictives}>Supprimer les fictives</button>
+      </div>
+    </div>
+  {/if}
 
   <h2>Mes données</h2>
   <p class="aide">Tes sorties et tes parcours sont gardés sur cet appareil. Une sauvegarde permet de les retrouver sur une autre tablette.</p>

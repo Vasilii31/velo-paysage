@@ -54,6 +54,18 @@ export async function supprimerToutesLesSorties(): Promise<void> {
   });
 }
 
+/** Efface les performances fictives seulement (spec 0.4, § 6). */
+export async function supprimerSortiesFictives(): Promise<number> {
+  const fictives = (await listerSorties()).filter((s) => s.fictive);
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const tx = db.transaction(SORTIES, 'readwrite');
+    fictives.forEach((s) => tx.objectStore(SORTIES).delete(s.id));
+    tx.oncomplete = () => resoudre(fictives.length);
+    tx.onerror = () => rejeter(tx.error);
+  });
+}
+
 export async function ecrireParcoursPlusieurs(liste: Parcours[]): Promise<void> {
   const db = await ouvrir();
   return new Promise((resoudre, rejeter) => {

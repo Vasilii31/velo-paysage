@@ -24,6 +24,15 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,json}'],
+        // La bibliothèque de cols est chargée à la demande, puis gardée pour le hors-ligne (spec 0.4, § 2).
+        globIgnores: ['bibliotheque/**'],
+        runtimeCaching: [
+          {
+            urlPattern: ({ url }) => url.pathname.startsWith('/bibliotheque/'),
+            handler: 'StaleWhileRevalidate',
+            options: { cacheName: 'bibliotheque', expiration: { maxEntries: 400 } }
+          }
+        ],
         // Les images et scripts Google ne sont jamais mis en cache (conditions Google).
         navigateFallbackDenylist: [/^\/api/]
       }

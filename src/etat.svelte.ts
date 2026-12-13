@@ -1,6 +1,7 @@
 // État partagé de l'application (Svelte 5).
 
 import { chargerReglages, sauverReglages, type Reglages } from './lib/reglages';
+import { basculerFait, basculerFavori, chargerMarques, sauverMarques, type MarquesCols } from './lib/cols';
 import { SourceBluetooth, SourceSimulee, type EtatSource, type SourceCadence } from './lib/cadence';
 
 class EtatApp {
@@ -9,6 +10,17 @@ class EtatApp {
   etatCapteur = $state<EtatSource>('deconnecte');
   erreurCapteur = $state<string | null>(null);
   readonly simulation = new SourceSimulee();
+  marques = $state<MarquesCols>(chargerMarques());
+
+  majMarques(m: MarquesCols): void {
+    this.marques = sauverMarques(m);
+  }
+  basculerFavori(id: string): void {
+    this.majMarques(basculerFavori(this.marques, id));
+  }
+  basculerFait(id: string): void {
+    this.majMarques(basculerFait(this.marques, id));
+  }
 
   majReglages(r: Reglages): void {
     this.reglages = sauverReglages(r);

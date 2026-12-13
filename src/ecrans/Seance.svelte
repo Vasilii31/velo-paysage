@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import type { Parcours } from '../lib/parcours';
-  import { indexA, panoA } from '../lib/parcours';
+  import { indexA } from '../lib/parcours';
   import { Annonceur, vitesse } from '../lib/effort';
-  import { cap } from '../lib/geo';
+  import { Nettete, nombreAvance, occurrences, planifier, rangA, zoomDe, AVANCE_MAX } from '../lib/photos';
   import { trousDeCouverture, TROU_M } from '../lib/preparation';
   import { SourceSimulee } from '../lib/cadence';
   import { bip, chargerGoogleMaps, garderEcranAllume, libererEcran } from '../lib/appareil';
@@ -27,35 +27,32 @@
   const total = P.longueur_m;
   const trous = trousDeCouverture(P, TROU_M);
 
-  // Premier point de chaque photo : sert à l'ordre des photos, à l'orientation et au zoom.
-  const premierIndex = new Map<string, number>();
-  pts.forEach((p, i) => {
-    if (p.pano && !premierIndex.has(p.pano)) premierIndex.set(p.pano, i);
-  });
-  const idx = (id: string | null) => (id ? (premierIndex.get(id) ?? -1) : -1);
-  function capDe(id: string): number {
-    const i = idx(id);
-    const a = pts[Math.max(0, Math.min(i, pts.length - 3))];
-    const b = pts[Math.min(pts.length - 1, Math.max(0, Math.min(i, pts.length - 3)) + 2)];
-    return cap(a, b);
-  }
-
-  // --- Deux panoramas superposés : on voit l'un, l'autre charge la photo suivante (spec 0.2, Q9).
+  // --- Photos (spec 0.4, § 1) : un panorama visible et jusqu'à 3 cachés qui préchargent les suivantes.
+  // Chaque passage devant une photo a son rang (une même photo peut revenir en aller-retour).
+  const occ = occurrences(pts);
+  const nbEmplacements = 1 + (reglages.photosAvance > 0 ? reglages.photosAvance : AVANCE_MAX);
   interface Emplacement {
     div: HTMLDivElement | null;
     pano: google.maps.StreetViewPanorama | null;
-    id: string | null;
-    prete: boolean;
-    depuis: number;
+    rang: number | null;
+    trouveeA: number | null; // instant où Google a trouvé la photo (null : en cours)
+    demandeeA: number;
   }
-  const emp: Emplacement[] = [
-    { div: null, pano: null, id: null, prete: false, depuis: 0 },
-    { div: null, pano: null, id: null, prete: false, depuis: 0 }
-  ];
+  const emp: Emplacement[] = Array.from({ length: nbEmplacements }, () => ({
+    div: null,
+    pano: null,
+    rang: null,
+    trouveeA: null,
+    demandeeA: 0
+  }));
+  const nettete = new Nettete();
+  let arreterObservation = () => {};
   let visible = $state(0);
-  let echelles = $state([1, 1]);
+  let echelles = $state(Array.from({ length: nbEmplacements }, () => 1));
   let enFondu = $state(false);
   let ancien = -1; // emplacement qui s'efface pendant le fondu
+  let pretes = $state(0); // photos nettes d'avance (indicateur de simulation)
+  let sautees = $state(0);
   const fondu = reglages.dureeFondu;
   const zoomMax = reglages.zoomPhotos / 100;
 
@@ -99,71 +96,50 @@
     return 'var(--vert)';
   }
 
-  function charger(k: number, id: string) {
+  function charger(k: number, rang: number) {
     const e = emp[k];
-    if (!e.pano) return;
-    e.id = id;
-    e.prete = false;
-    e.depuis = performance.now();
-    e.pano.setPano(id);
-    e.pano.setPov({ heading: capDe(id), pitch: 0 });
+    if (!e.pano || !occ[rang]) return;
+    e.rang = rang;
+    e.trouveeA = null;
+    e.demandeeA = performance.now();
+    e.pano.setPano(occ[rang].pano);
+    e.pano.setPov({ heading: occ[rang].cap, pitch: 0 });
   }
 
-  /** Photo suivante, différente de celle affichée, dans les 60 m qui viennent. */
-  function panoSuivant(actuel: string): string | null {
-    const i0 = indexA(pts, d);
-    for (let i = i0 + 1; i < pts.length && pts[i].d - d <= 60; i++) {
-      if (pts[i].pano && pts[i].pano !== actuel) return pts[i].pano;
-    }
-    return null;
-  }
-
-  function basculer() {
+  function basculer(k: number) {
     enFondu = true;
     ancien = visible;
-    visible = 1 - visible;
+    visible = k;
     setTimeout(() => {
       enFondu = false;
       ancien = -1;
     }, fondu * 1000 + 50);
   }
 
-  /** Zoom d'une photo selon la distance parcourue depuis son point (jusqu'à 1,5 fois l'amplitude). */
-  function zoomDe(id: string | null): number {
-    if (!id || zoomMax === 0) return 1;
-    const debut = pts[Math.max(0, idx(id))]?.d ?? 0;
-    let fin = debut + 12;
-    for (let i = Math.max(0, idx(id)) + 1; i < pts.length && pts[i].d - debut <= 60; i++) {
-      if (pts[i].pano && pts[i].pano !== id) {
-        fin = pts[i].d;
-        break;
-      }
-    }
-    const prog = Math.max(0, Math.min(1.5, (d - debut) / Math.max(5, fin - debut)));
-    return 1 + zoomMax * prog;
+  function estNette(e: Emplacement, t: number): boolean {
+    if (e.rang === null) return false;
+    // Photo introuvable ou réseau muet : au bout de 5 s on la considère comme chargée.
+    if (e.trouveeA === null) return t - e.demandeeA > 5000;
+    return nettete.nette(occ[e.rang].pano, e.trouveeA, t);
   }
 
   function majPanorama() {
-    const cible = panoA(pts, d);
-    const vis = emp[visible];
-    const cach = emp[1 - visible];
-    if (!cible || !vis.pano || !cach.pano) return;
-
-    if (cible === vis.id) {
-      const suivant = panoSuivant(cible);
-      if (suivant && cach.id !== suivant && !enFondu && (cach.prete || performance.now() - cach.depuis > 2500 || !cach.id)) {
-        charger(1 - visible, suivant);
-      }
-    } else if (cach.id === cible) {
-      if (cach.prete && !enFondu) basculer();
-    } else if (cach.prete && !enFondu && idx(cach.id) > idx(vis.id) && idx(cach.id) <= idx(cible)) {
-      basculer(); // la photo prête est plus proche que celle affichée : on la montre
-    } else if (!enFondu && (cach.prete || !cach.id || performance.now() - cach.depuis > 2500)) {
-      charger(1 - visible, cible); // le réseau traîne : on saute à la photo la plus proche
+    if (!occ.length || emp.some((e) => !e.pano)) return;
+    const t = performance.now();
+    const cible = rangA(occ, d);
+    const avance = nombreAvance(v, reglages.photosAvance, occ, cible);
+    const etats = emp.map((e) => ({ rang: e.rang, nette: estNette(e, t) }));
+    const plan = planifier(etats, visible, ancien >= 0 ? [ancien] : [], enFondu, cible, avance, occ.length);
+    if (plan.afficher !== null) {
+      sautees += plan.sautees;
+      basculer(plan.afficher);
     }
+    for (const c of plan.charger) charger(c.emplacement, c.rang);
+    const vr = emp[visible].rang ?? -1;
+    pretes = emp.filter((e, k) => k !== visible && e.rang !== null && e.rang > vr && estNette(e, t)).length;
 
     // Zoom avant continu ; pendant le fondu, l'ancienne photo continue de zoomer, la nouvelle part de 1.
-    echelles = [0, 1].map((k) => (k === visible || k === ancien ? zoomDe(emp[k].id) : 1));
+    echelles = emp.map((e, k) => (k === visible || k === ancien ? zoomDe(occ, e.rang, d, zoomMax) : 1));
   }
 
   function majCarte(force = false) {
@@ -263,12 +239,11 @@
     garderEcranAllume();
     try {
       await chargerGoogleMaps();
-      const premier = panoA(pts, 0);
-      for (let k = 0; k < 2; k++) {
-        const e = emp[k];
+      arreterObservation = nettete.observer();
+      emp.forEach((e, k) => {
         e.pano = new google.maps.StreetViewPanorama(e.div!, {
-          pano: premier ?? undefined,
-          pov: { heading: premier ? capDe(premier) : 0, pitch: 0 },
+          pano: k === 0 && occ[0] ? occ[0].pano : undefined,
+          pov: { heading: occ[0]?.cap ?? 0, pitch: 0 },
           disableDefaultUI: true,
           clickToGo: false,
           linksControl: false,
@@ -282,19 +257,21 @@
           scrollwheel: false,
           disableDoubleClickZoom: true
         });
-        e.id = premier;
-        e.depuis = performance.now();
-        // Une fois la photo chargée, on remet l'orientation (Google remet parfois la sienne).
+        if (k === 0 && occ[0]) {
+          e.rang = 0;
+          e.demandeeA = performance.now();
+        }
+        // Une fois la photo trouvée, on remet l'orientation (Google remet parfois la sienne).
         e.pano.addListener('status_changed', () => {
           if (e.pano?.getStatus() !== google.maps.StreetViewStatus.OK) return;
-          const id = e.id;
+          const rang = e.rang;
           setTimeout(() => {
-            if (e.id !== id || !id) return;
-            e.pano?.setPov({ heading: capDe(id), pitch: 0 });
-            e.prete = true;
-          }, 350);
+            if (e.rang !== rang || rang === null) return;
+            e.pano?.setPov({ heading: occ[rang].cap, pitch: 0 });
+            e.trouveeA = performance.now();
+          }, 150);
         });
-      }
+      });
     } catch (err) {
       erreur = err instanceof Error ? err.message : String(err);
     }
@@ -305,6 +282,7 @@
 
   onDestroy(() => {
     if (minuterie) clearInterval(minuterie);
+    arreterObservation();
     window.removeEventListener('keydown', clavier);
     libererEcran();
   });
@@ -382,7 +360,7 @@
 </script>
 
 <div class="seance">
-  {#each [0, 1] as k (k)}
+  {#each emp as _, k (k)}
     <div
       class="panorama"
       class:visible={visible === k}
@@ -466,6 +444,7 @@
         <button class="saut" onclick={() => allerA(d - 1000)}>−1 km</button>
         <button class="saut" onclick={() => allerA(d + 1000)}>+1 km</button>
       </label>
+      <div class="indicateur">Photos prêtes d'avance : {pretes} · sautées : {sautees}</div>
     {/if}
   </div>
 </div>
@@ -533,5 +512,6 @@
   .simulation input { flex: 1; }
   .saut { background: rgba(255, 255, 255, 0.15); border-radius: 10px; padding: 8px 14px; font-size: 16px; }
   .cliquable { cursor: pointer; }
+  .indicateur { font-size: 13px; color: var(--doux); opacity: 0.8; margin-top: 4px; }
   .record { font-size: 4vh; font-weight: 700; color: #8ee0a8; }
 </style>
