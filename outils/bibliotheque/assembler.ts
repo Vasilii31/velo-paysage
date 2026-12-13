@@ -23,7 +23,8 @@ export function assembler(liste: DonneesPays[]): { index: IndexBibliotheque; tui
       if (!c.versants.length || vus.has(id)) continue; // un col frontalier n'est gardé qu'une fois
       vus.add(id);
       const diff = Math.max(...c.versants.map((v) => v.fiets));
-      cols.push([id, c.nom, +c.lat.toFixed(5), +c.lng.toFixed(5), c.alt, d.pays, diff, c.versants.length]);
+      const long = Math.max(...c.versants.map((v) => v.longueur_m));
+      cols.push([id, c.nom, +c.lat.toFixed(5), +c.lng.toFixed(5), c.alt, d.pays, diff, c.versants.length, long]);
       (tuiles[cleTuile(c)] ??= {})[id] = c.versants;
     }
   }

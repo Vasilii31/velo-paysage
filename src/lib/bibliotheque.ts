@@ -10,8 +10,8 @@ export const COUVERTURE_MIN = 0.95;
 export const PAS_CONTROLE_SV_M = 200;
 export const TAILLE_TUILE = 1; // degrés
 
-/** Un col dans l'index : [id, nom, lat, lng, altitude, pays, difficulté max (FIETS), nombre de versants]. */
-export type LigneIndex = [string, string, number, number, number, string, number, number];
+/** Un col dans l'index : [id, nom, lat, lng, altitude, pays, difficulté max (FIETS), nombre de versants, plus long versant (m)]. */
+export type LigneIndex = [string, string, number, number, number, string, number, number, number?];
 
 export interface IndexBibliotheque {
   version: number;
@@ -29,6 +29,7 @@ export interface ColBiblio {
   pays: string;
   difficulte: number;
   versants: number;
+  longueur_max_m: number; // 0 si inconnue
 }
 
 export interface VersantBiblio {
@@ -56,7 +57,8 @@ export const ligneVersCol = (l: LigneIndex): ColBiblio => ({
   alt: l[4],
   pays: l[5],
   difficulte: l[6],
-  versants: l[7]
+  versants: l[7],
+  longueur_max_m: l[8] ?? 0
 });
 
 export const cleTuile = (p: LatLng) =>
@@ -166,9 +168,12 @@ export function analyserMontee(altitudes: number[], pas: number): Analyse {
     longueur_m: Math.round(longueur),
     denivele_m: Math.round(denivele),
     pente_moyenne: longueur > 0 ? Math.round(((alt[fin] - alt[debut]) / longueur) * 1000) / 10 : 0,
-    pente_max: Math.round(max * 10) / 10
+    pente_max: Math.round(Math.min(PENTE_MAX_PLAUSIBLE, max) * 10) / 10
   };
 }
+
+/** Au-delà, c'est presque toujours un défaut du relief (pont, tunnel, falaise). */
+export const PENTE_MAX_PLAUSIBLE = 15;
 
 export const garderVersant = (a: Pick<Analyse, 'longueur_m' | 'denivele_m'>) =>
   a.longueur_m >= LONGUEUR_MIN_M && a.denivele_m >= DENIVELE_MIN_BIBLIO_M;

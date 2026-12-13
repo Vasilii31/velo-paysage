@@ -17,6 +17,7 @@ import { photoAcceptable, type MetaPano } from '../../src/lib/preparation';
 import {
   analyserMontee,
   COUVERTURE_MIN,
+  decoderPolyligne,
   encoderPolyligne,
   fiets,
   garderVersant,
@@ -101,11 +102,23 @@ node.p(w.w);
 out body;`;
 }
 
-export function requeteLieux(pays: string): string {
-  return `[out:json][timeout:1100];
-area["ISO3166-1"="${pays}"][admin_level=2]->.a;
-node[place~"^(city|town|village|hamlet)$"][name](area.a);
+/** Lieux habités d'une dalle de 1° × 1° (frontières comprises : un col frontalier a des villages des deux côtés). */
+export function requeteLieux(lat: number, lng: number): string {
+  return `[out:json][timeout:300];
+node[place~"^(city|town|village|hamlet)$"][name](${lat},${lng},${lat + 1},${lng + 1});
 out body;`;
+}
+
+/** Dalles de 1° × 1° touchées par le rayon de recherche autour des cols. */
+export function dallesAutour(cols: { lat: number; lon: number }[], rayonM = RAYON_M): string[] {
+  const res = new Set<string>();
+  for (const c of cols) {
+    const dLat = rayonM / 111_000;
+    const dLng = rayonM / (111_000 * Math.cos((c.lat * Math.PI) / 180));
+    for (let la = Math.floor(c.lat - dLat); la <= Math.floor(c.lat + dLat); la++)
+      for (let lo = Math.floor(c.lon - dLng); lo <= Math.floor(c.lon + dLng); lo++) res.add(`${la},${lo}`);
+  }
+  return [...res];
 }
 
 // --- Itinéraires (au plus une requête par seconde)
@@ -233,12 +246,18 @@ async function construirePays(pays: string, relief: Relief, cle: string | undefi
   const donnees = lireDonnees(pays);
   if (donnees.termine) {
     console.log(`${pays} : déjà terminé`);
-    return true;
+    return cle ? completerCouverture(donnees, cle, finAu) : true;
   }
   console.log(`${pays} : cols sur une route…`);
   const cols = await overpass(requeteCols(pays));
-  console.log(`${pays} : ${cols.length} cols. Lieux habités…`);
-  const noeudsLieux = await overpass(requeteLieux(pays));
+  const dalles = dallesAutour(cols.filter((n) => !donnees.cols[`n${n.id}`]));
+  console.log(`${pays} : ${cols.length} cols. Lieux habités (${dalles.length} dalles)…`);
+  const noeudsLieux: NoeudOsm[] = [];
+  const vus = new Set<number>();
+  for (const d of dalles) {
+    const [la, lo] = d.split(',').map(Number);
+    for (const n of await overpass(requeteLieux(la, lo))) if (!vus.has(n.id) && vus.add(n.id)) noeudsLieux.push(n);
+  }
   const lieux = noeudsLieux.map(enLieu);
   const villages = noeudsLieux.filter((n) => n.tags!.place !== 'hamlet').map(enLieu);
   console.log(`${pays} : ${lieux.length} lieux, dont ${villages.length} villages et villes`);
@@ -270,6 +289,30 @@ async function construirePays(pays: string, relief: Relief, cle: string | undefi
   donnees.termine = true;
   ecrireDonnees(donnees);
   console.log(`${pays} : terminé`);
+  return true;
+}
+
+/** Pays calculé sans clé Google : contrôle la couverture Street View après coup. */
+async function completerCouverture(donnees: DonneesPays, cle: string, finAu: number): Promise<boolean> {
+  let faits = 0;
+  for (const c of Object.values(donnees.cols)) {
+    if (!c.versants.some((v) => v.couverture === null)) continue;
+    if (Date.now() > finAu) {
+      ecrireDonnees(donnees);
+      return false;
+    }
+    for (const v of c.versants) {
+      if (v.couverture !== null) continue;
+      const pts = reechantillonner(decoderPolyligne(v.trace), PAS_CONTROLE_SV_M).map((e) => e.p);
+      v.couverture = Math.round((await couverture(pts, cle)) * 100) / 100;
+    }
+    c.versants = c.versants.filter((v) => (v.couverture ?? 1) >= COUVERTURE_MIN);
+    if (++faits % 50 === 0) {
+      ecrireDonnees(donnees);
+      console.log(`${donnees.pays} : couverture contrôlée pour ${faits} cols`);
+    }
+  }
+  ecrireDonnees(donnees);
   return true;
 }
 
