@@ -4,6 +4,8 @@ Application web (PWA) pour vélo d'appartement : un paysage Street View défile 
 
 Spec : « Spec prototype – Application vélo d'appartement » (document du projet).
 
+App en ligne (accès réservé par Cloudflare Access) : https://velo-paysage.franco-olivier.workers.dev
+
 ## Tester sur ordinateur
 
 ```bash
