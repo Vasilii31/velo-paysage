@@ -1,6 +1,6 @@
 // Assemble les données des pays en fichiers statiques pour l'app (spec 0.4, § 2) :
 //   public/bibliotheque/index.json        tous les cols gardés (au moins un versant)
-//   public/bibliotheque/tuiles/<lat>_<lng>.json   versants des cols, par dalle de 1° × 1°
+//   public/bibliotheque/tuiles/<lat>_<lng>.json   versants et départs des cols, par dalle de 1° × 1°
 //
 //   npx tsx outils/bibliotheque/assembler.ts
 
@@ -25,7 +25,7 @@ export function assembler(liste: DonneesPays[]): { index: IndexBibliotheque; tui
       const diff = Math.max(...c.versants.map((v) => v.fiets));
       const long = Math.max(...c.versants.map((v) => v.longueur_m));
       cols.push([id, c.nom, +c.lat.toFixed(5), +c.lng.toFixed(5), c.alt, d.pays, diff, c.versants.length, long]);
-      (tuiles[cleTuile(c)] ??= {})[id] = c.versants;
+      (tuiles[cleTuile(c)] ??= {})[id] = c.departs?.length ? { v: c.versants, d: c.departs } : { v: c.versants };
     }
   }
   cols.sort((a, b) => a[0].localeCompare(b[0]));

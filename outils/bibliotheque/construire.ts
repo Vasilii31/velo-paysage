@@ -1,4 +1,4 @@
-// Construction de la bibliothèque de cols (spec 0.4, § 2), pays par pays.
+// Construction de la bibliothèque de cols (spec 0.4, § 2 ; spec 0.6, § 2), pays par pays.
 //
 //   npx tsx outils/bibliotheque/construire.ts --pays FR,BE [--duree-max 320]
 //
@@ -7,14 +7,24 @@
 // d'environnement GOOGLE_MAPS_KEY est définie. Reprise possible : chaque col traité est noté dans
 // outils/bibliotheque/donnees/<PAYS>.json, qui est enregistré régulièrement.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Relief } from './relief';
-import { distance, reechantillonner, type LatLng } from '../../src/lib/geo';
-import { candidatsParDirection, memeVersant, type Lieu } from '../../src/lib/recherche';
+import { cap, distance, reechantillonner, type LatLng } from '../../src/lib/geo';
+import { memeVersant, type Lieu } from '../../src/lib/recherche';
+import {
+  compacter,
+  departDeMatrice,
+  DEPARTS_MAX,
+  matriceDistances,
+  RAYON_DEPARTS_M,
+  type Depart,
+  type DepartCompact
+} from '../../src/lib/departs';
+import { lireCsv, normaliserNom } from './texte';
 import { photoAcceptable, type MetaPano } from '../../src/lib/preparation';
 import {
   analyserMontee,
@@ -37,6 +47,9 @@ export interface ColTraite {
   lng: number;
   alt: number;
   versants: VersantBiblio[];
+  departs?: DepartCompact[]; // spec 0.6, § 2.1
+  ecartes?: Ecarte[]; // versants écartés et pourquoi (construction seulement)
+  v6?: boolean; // traité avec les règles de la 0.6
 }
 export interface DonneesPays {
   pays: string;
@@ -46,8 +59,7 @@ export interface DonneesPays {
 }
 
 // --- Réglages du calcul
-const RAYON_M = 25_000; // villages de départ cherchés autour du col
-const CANDIDATS_MAX = 6; // itinéraires calculés par col (un par direction)
+const RAYON_M = 25_000; // villages de départ de montée cherchés autour du col
 const LONGUEUR_MAX_M = 40_000;
 const PAS_M = 50;
 const OSRM = 'https://routing.openstreetmap.de/routed-car/route/v1/driving/';
@@ -56,7 +68,7 @@ const OVERPASS = [
   'https://overpass.private.coffee/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter'
 ];
-const AGENT = 'velo-paysage-bibliotheque/0.4 (usage personnel, une requete par seconde)';
+const AGENT = 'velo-paysage-bibliotheque/0.6 (usage personnel, une requete par seconde)';
 
 const attendre = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -195,33 +207,152 @@ async function couverture(points: LatLng[], cle: string): Promise<number> {
   return points.length ? ok / points.length : 0;
 }
 
-// --- Versants d'un col
+// --- Versants d'un col (spec 0.4, § 2 ; spec 0.6, § 2.4 et § 2.5)
+
+/** Lieu de la construction : son rang (ville 4, bourg 3, village 2, hameau 1) et sa population. */
+export interface LieuB extends Lieu {
+  rang: number;
+  pop: number;
+}
+const RANGS: Record<string, number> = { city: 4, town: 3, village: 2, hamlet: 1 };
+export const rangLieu = (place: string | undefined) => RANGS[place ?? ''] ?? 0;
+
+export interface Ecarte {
+  depart: string;
+  raison: string;
+}
+
+const PAR_SECTEUR = 3; // départs de montée essayés par direction (0.4 : 1)
+const PRES_D_UN_VERSANT_M = 800; // un village aussi près d'un versant connu donnerait le même
+const NOM_PRES_MONTEE_M = 1000;
+const NOM_PRES_PIED_M = 5000;
+const SECTEURS_DEPARTS = 8;
+const secteurDe = (col: LatLng, p: LatLng) => Math.floor(((cap(col, p) + 360 / SECTEURS_DEPARTS / 2) % 360) / (360 / SECTEURS_DEPARTS));
+
+/** Plus petite distance d'un point à une trace (points pris tous les ~200 m). */
+function distanceTrace(p: LatLng, trace: LatLng[], pas = 4): number {
+  let d = Infinity;
+  for (let i = 0; i < trace.length; i += pas) d = Math.min(d, distance(p, trace[i]));
+  return Math.min(d, distance(p, trace[trace.length - 1]));
+}
+
+/**
+ * Nom d'un versant : la plus grande localité (ville, puis bourg, puis village) à moins de 1 km de la montée
+ * ou à moins de 5 km de son pied. Aucun lieu-dit ni hameau : null s'il n'y a pas de village.
+ */
+export function nomVersant(trace: LatLng[], lieux: LieuB[]): string | null {
+  if (!trace.length) return null;
+  const pied = trace[0];
+  let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+  for (const p of trace) {
+    minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
+    minLng = Math.min(minLng, p.lng); maxLng = Math.max(maxLng, p.lng);
+  }
+  const m = 0.06; // ≈ 5 km
+  let best: { l: LieuB; d: number } | null = null;
+  for (const l of lieux) {
+    if (l.rang < 2 || l.lat < minLat - m || l.lat > maxLat + m || l.lng < minLng - m * 1.5 || l.lng > maxLng + m * 1.5) continue;
+    const dPied = distance(l, pied);
+    if (dPied > NOM_PRES_PIED_M && distanceTrace(l, trace) > NOM_PRES_MONTEE_M) continue;
+    if (
+      !best ||
+      l.rang > best.l.rang ||
+      (l.rang === best.l.rang && (l.pop > best.l.pop || (l.pop === best.l.pop && dPied < best.d)))
+    )
+      best = { l, d: dPied };
+  }
+  return best?.l.nom ?? null;
+}
+
+/** Départs de montée à essayer : les 3 plus proches villages par direction, au moins 150 m plus bas. */
+export function candidatsMontee(sommet: Lieu, villages: Lieu[], parSecteur = PAR_SECTEUR): Lieu[] {
+  const alt = sommet.altitude ?? -Infinity;
+  const tries = villages
+    .filter((v) => v.altitude !== undefined && alt - v.altitude >= 150)
+    .sort((a, b) => distance(sommet, a) - distance(sommet, b));
+  const parS = new Map<number, number>();
+  const res: Lieu[] = [];
+  for (const v of tries) {
+    const s = secteurDe(sommet, v);
+    if ((parS.get(s) ?? 0) >= parSecteur) continue;
+    parS.set(s, (parS.get(s) ?? 0) + 1);
+    res.push(v);
+  }
+  return res;
+}
+
+/** Départs cités par le recensement pour ce col, retrouvés parmi les lieux et les cols connus (à 40 km au plus). */
+export function departsRecensement(
+  col: { nom: string; lat: number; lng: number; alt: number },
+  recensement: { col: string; depart: string; altitude: string }[],
+  lieuxEtCols: Lieu[]
+): Lieu[] {
+  const nCol = normaliserNom(col.nom);
+  const res: Lieu[] = [];
+  for (const r of recensement) {
+    if (normaliserNom(r.col) !== nCol || Math.abs(+r.altitude - col.alt) > 60) continue;
+    const nDep = normaliserNom(r.depart);
+    let best: Lieu | null = null;
+    for (const l of lieuxEtCols) {
+      if (normaliserNom(l.nom) !== nDep) continue;
+      const d = distance(col, l);
+      if (d < 500 || d > 40_000) continue;
+      if (!best || d < distance(col, best)) best = l;
+    }
+    if (best && !res.includes(best)) res.push(best);
+  }
+  return res;
+}
 
 export async function versantsDuCol(
   col: { lat: number; lng: number; alt: number },
-  villages: Lieu[],
-  lieux: Lieu[],
+  villages: LieuB[],
+  lieux: LieuB[],
   relief: Relief,
-  cle: string | undefined
-): Promise<VersantBiblio[]> {
+  cle: string | undefined,
+  existants: VersantBiblio[] = [],
+  autresDeparts: Lieu[] = []
+): Promise<{ versants: VersantBiblio[]; ecartes: Ecarte[] }> {
   const proches = villages.filter((v) => distance(col, v) <= RAYON_M);
   for (const v of proches) if (v.altitude === undefined) v.altitude = Math.round(await relief.altitude(v.lat, v.lng));
   const sommet: Lieu = { nom: '', detail: '', lat: col.lat, lng: col.lng, altitude: col.alt };
-  const candidats = candidatsParDirection(sommet, proches, CANDIDATS_MAX, 150);
-  const trouves: { v: VersantBiblio; trace: LatLng[] }[] = [];
+  const candidats = [...autresDeparts, ...candidatsMontee(sommet, proches)];
+  const ecartes: Ecarte[] = [];
+  const trouves: { v: VersantBiblio; trace: LatLng[]; nouveau: boolean }[] = existants.map((v) => ({
+    v,
+    trace: decoderPolyligne(v.trace),
+    nouveau: false
+  }));
   for (const c of candidats) {
+    if (trouves.some((t) => distanceTrace(c, t.trace) < PRES_D_UN_VERSANT_M)) continue;
     const route = await itineraire(c, col);
-    if (!route || distance(route[route.length - 1], col) > 300) continue;
+    if (!route) {
+      ecartes.push({ depart: c.nom, raison: 'route introuvable' });
+      continue;
+    }
+    if (distance(route[route.length - 1], col) > 300) {
+      ecartes.push({ depart: c.nom, raison: 'la route ne va pas au col' });
+      continue;
+    }
     const ech = reechantillonner(route, PAS_M);
-    if (ech[ech.length - 1].d > LONGUEUR_MAX_M * 1.5) continue;
+    if (ech[ech.length - 1].d > LONGUEUR_MAX_M * 1.5) {
+      ecartes.push({ depart: c.nom, raison: 'trop long' });
+      continue;
+    }
     const alt = await relief.altitudes(ech.map((e) => e.p));
     const a = analyserMontee(alt, PAS_M);
-    if (!garderVersant(a) || a.longueur_m > LONGUEUR_MAX_M) continue;
+    if (a.longueur_m > LONGUEUR_MAX_M) {
+      ecartes.push({ depart: c.nom, raison: 'trop long' });
+      continue;
+    }
+    if (!garderVersant(a)) {
+      ecartes.push({ depart: c.nom, raison: 'trop peu de montée' });
+      continue;
+    }
     const trace = ech.slice(a.debut).map((e) => e.p);
     const pied = trace[0];
-    const nomPied = plusProche(pied, lieux);
     const versant: VersantBiblio = {
-      depart: nomPied && distance(nomPied, pied) < 3000 ? nomPied.nom : c.nom,
+      depart: c.nom,
       pied: { lat: +pied.lat.toFixed(5), lng: +pied.lng.toFixed(5) },
       alt_pied: Math.round(alt[a.debut]),
       longueur_m: a.longueur_m,
@@ -235,21 +366,117 @@ export async function versantsDuCol(
     };
     const doublon = trouves.findIndex((t) => memeVersant(t.trace, trace));
     if (doublon >= 0) {
-      if (versant.denivele_m > trouves[doublon].v.denivele_m) trouves[doublon] = { v: versant, trace };
+      ecartes.push({ depart: c.nom, raison: 'doublon' });
+      const t = trouves[doublon];
+      if (t.nouveau && versant.denivele_m > t.v.denivele_m) trouves[doublon] = { v: versant, trace, nouveau: true };
       continue;
     }
-    trouves.push({ v: versant, trace });
+    trouves.push({ v: versant, trace, nouveau: true });
   }
-  const res: VersantBiblio[] = [];
+  const versants: VersantBiblio[] = [];
   for (const t of trouves) {
-    if (cle) {
+    if (t.nouveau && cle) {
       const pts = reechantillonner(t.trace, PAS_CONTROLE_SV_M).map((e) => e.p);
       t.v.couverture = Math.round((await couverture(pts, cle)) * 100) / 100;
-      if (t.v.couverture < COUVERTURE_MIN) continue;
+      if (t.v.couverture < COUVERTURE_MIN) {
+        ecartes.push({ depart: t.v.depart, raison: 'photos insuffisantes' });
+        continue;
+      }
     }
-    res.push(t.v);
+    // Nom du versant (spec 0.6, § 2.5) ; à défaut, le lieu le plus proche du pied comme en 0.4.
+    const nom = nomVersant(t.trace, lieux);
+    const proche = plusProche(t.trace[0], lieux);
+    t.v.depart = nom ?? (proche && distance(proche, t.trace[0]) < 3000 ? proche.nom : t.v.depart);
+    versants.push(t.v);
   }
-  return res.sort((a, b) => b.denivele_m - a.denivele_m);
+  return { versants: versants.sort((a, b) => b.denivele_m - a.denivele_m), ecartes };
+}
+
+// --- Départs préchargés autour d'un col (spec 0.6, § 2.1)
+
+const POOL_MAX = 60;
+
+/** Garde d'abord les plus proches de chaque direction (jusqu'à `parSecteur`), puis les plus importants. */
+function repartir<T extends LieuB>(col: LatLng, liste: T[], cle: (x: T) => number, max: number, parSecteur: number): T[] {
+  const tries = [...liste].sort((a, b) => cle(a) - cle(b));
+  const res: T[] = [];
+  const parS = new Map<number, number>();
+  for (const l of tries) {
+    const s = secteurDe(col, l);
+    if ((parS.get(s) ?? 0) >= parSecteur) continue;
+    parS.set(s, (parS.get(s) ?? 0) + 1);
+    res.push(l);
+    if (res.length >= max) return res;
+  }
+  const reste = tries
+    .filter((l) => !res.includes(l))
+    .sort((a, b) => b.rang - a.rang || b.pop - a.pop || cle(a) - cle(b));
+  return [...res, ...reste].slice(0, max);
+}
+
+let derniereTable = 0;
+async function tableOsrm(points: LatLng[]): Promise<(number | null)[][] | null> {
+  for (let essai = 0; essai < 4; essai++) {
+    const pause = Math.max(derniereOsrm, derniereTable) + 1100 - Date.now();
+    if (pause > 0) await attendre(pause);
+    derniereTable = Date.now();
+    try {
+      return await matriceDistances(points, 'velo', (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(90_000) }), {
+        'User-Agent': AGENT
+      });
+    } catch (e) {
+      if (essai === 3) console.warn('Matrice de distances :', String(e));
+      await attendre(5000 * (essai + 1));
+    }
+  }
+  return null;
+}
+
+/** Matrice complète, en morceaux si le serveur refuse une grande matrice. */
+async function matrice(col: LatLng, pieds: LatLng[], pool: LatLng[]): Promise<{ m: (number | null)[][] | null; pool: LatLng[] }> {
+  const base = [col, ...pieds];
+  const entiere = await tableOsrm([...base, ...pool]);
+  if (entiere) return { m: entiere, pool };
+  // Morceaux de 20 lieux : on reconstitue une matrice base + pool (les distances entre lieux ne servent pas).
+  const n = base.length + pool.length;
+  const m: (number | null)[][] = Array.from({ length: n }, () => Array<number | null>(n).fill(null));
+  let ok = false;
+  for (let k = 0; k < pool.length; k += 20) {
+    const morceau = pool.slice(k, k + 20);
+    const t = await tableOsrm([...base, ...morceau]);
+    if (!t) continue;
+    ok = true;
+    const idx = (i: number) => (i < base.length ? i : base.length + k + (i - base.length));
+    for (let i = 0; i < t.length; i++) for (let j = 0; j < t.length; j++) m[idx(i)][idx(j)] = t[i][j];
+  }
+  return { m: ok ? m : null, pool };
+}
+
+export async function departsDuCol(col: LatLng, versants: VersantBiblio[], villages: LieuB[]): Promise<DepartCompact[] | null> {
+  if (!versants.length) return [];
+  const pieds = versants.map((v) => v.pied);
+  const candidats = villages.filter(
+    (l) =>
+      l.rang >= 2 &&
+      pieds.some((p) => distance(p, l) <= RAYON_DEPARTS_M) &&
+      !pieds.some((p) => distance(p, l) < 300) &&
+      distance(col, l) > 300
+  );
+  const pres = (l: LieuB) => Math.min(...pieds.map((p) => distance(p, l)));
+  const pool = repartir(col, candidats, pres, POOL_MAX, 3);
+  const { m } = await matrice(col, pieds, pool);
+  if (!m) return null;
+  const iPieds = pieds.map((_, k) => k + 1);
+  const departs: { l: LieuB; d: Depart }[] = [];
+  pool.forEach((l, k) => {
+    const d = departDeMatrice(l.nom, l, m, 1 + pieds.length + k, 0, iPieds);
+    const proche = Math.min(...d.aller_m.map((x) => (x === null ? Infinity : x)));
+    if (proche <= RAYON_DEPARTS_M) departs.push({ l, d });
+  });
+  const routeMin = new Map(departs.map((x) => [x.l, Math.min(...x.d.aller_m.map((a) => a ?? Infinity))]));
+  const gardes = repartir(col, departs.map((x) => x.l), (l) => routeMin.get(l)!, DEPARTS_MAX, 2);
+  const auPied = versants.map((v, k) => compacter(departDeMatrice(v.depart, v.pied, m, k + 1, 0, iPieds, k)));
+  return [...auPied, ...gardes.map((l) => compacter(departs.find((x) => x.l === l)!.d))];
 }
 
 // --- Un pays
@@ -318,6 +545,7 @@ async function lieuxGeofabrik(pays: string): Promise<NoeudOsm[] | null> {
     execFileSync('curl', ['-sfL', '--retry', '3', '-o', pbf, f.properties.urls!.pbf!], { stdio: 'inherit' });
     execFileSync('osmium', ['tags-filter', pbf, 'n/place=city,town,village,hamlet', '-o', lieux, '--overwrite']);
     execFileSync('osmium', ['export', lieux, '-f', 'geojsonseq', '-a', 'id', '-o', sortie, '--overwrite']);
+    rmSync(pbf, { force: true }); // place disque : les extraits des voisins sont gros
     const texte = readFileSync(sortie, 'utf8');
     mkdirSync(dirname(cache), { recursive: true });
     writeFileSync(cache, texte);
@@ -328,20 +556,80 @@ async function lieuxGeofabrik(pays: string): Promise<NoeudOsm[] | null> {
   }
 }
 
-const enLieu = (n: NoeudOsm): Lieu => ({ nom: n.tags!.name, detail: n.tags!.place ?? '', lat: n.lat, lng: n.lon });
+const enLieu = (n: NoeudOsm): LieuB => ({
+  nom: n.tags!.name,
+  detail: n.tags!.place ?? '',
+  lat: n.lat,
+  lng: n.lon,
+  rang: rangLieu(n.tags!.place),
+  pop: parseInt((n.tags!.population ?? '').replace(/\D/g, ''), 10) || 0
+});
+
+/** Pays voisins dont les villages servent aux cols frontaliers (spec 0.6, § 2.3). */
+export const VOISINS: Record<string, string[]> = {
+  FR: ['ES', 'AD', 'IT', 'CH', 'DE', 'BE', 'LU', 'MC']
+};
+const PRES_DES_COLS_M = 45_000;
+
+/** Ne garde que les lieux à moins de 45 km d'un col (grille de 0,5°). */
+export function lieuxPresDesCols<T extends LatLng>(lieux: T[], cols: LatLng[], rayon = PRES_DES_COLS_M): T[] {
+  const cle = (la: number, lo: number) => `${Math.floor(la * 2)},${Math.floor(lo * 2)}`;
+  const grille = new Map<string, LatLng[]>();
+  for (const c of cols) (grille.get(cle(c.lat, c.lng)) ?? grille.set(cle(c.lat, c.lng), []).get(cle(c.lat, c.lng))!).push(c);
+  return lieux.filter((l) => {
+    const i = Math.floor(l.lat * 2);
+    const j = Math.floor(l.lng * 2);
+    for (let a = -1; a <= 1; a++)
+      for (let b = -1; b <= 1; b++) for (const c of grille.get(`${i + a},${j + b}`) ?? []) if (distance(c, l) <= rayon) return true;
+    return false;
+  });
+}
+
+function lireRecensement(pays: string): { col: string; depart: string; altitude: string }[] {
+  const nomPays: Record<string, string> = { FR: 'France', ES: 'Espagne', IT: 'Italie', CH: 'Suisse', BE: 'Belgique' };
+  const f = join(ICI, 'recensement.csv');
+  if (!existsSync(f)) return [];
+  return lireCsv(readFileSync(f, 'utf8')).filter((r) => r.pays === nomPays[pays]) as never;
+}
+
+/** Calcule (ou recalcule) les versants et les départs d'un col, et le marque comme traité en 0.6. */
+async function traiterCol(
+  c: ColTraite,
+  villages: LieuB[],
+  lieux: LieuB[],
+  relief: Relief,
+  cle: string | undefined,
+  recensement: { col: string; depart: string; altitude: string }[],
+  lieuxEtCols: Lieu[]
+): Promise<void> {
+  const autres = departsRecensement(c, recensement, lieuxEtCols);
+  const { versants, ecartes } = await versantsDuCol(c, villages, lieux, relief, cle, c.versants, autres);
+  c.versants = versants;
+  c.ecartes = ecartes;
+  const departs = await departsDuCol(c, versants, villages);
+  if (departs === null) throw new Error('matrice de distances indisponible');
+  c.departs = departs;
+  c.v6 = true;
+}
 
 async function construirePays(pays: string, relief: Relief, cle: string | undefined, finAu: number): Promise<boolean> {
   const donnees = lireDonnees(pays);
-  if (donnees.termine) {
+  const aMettreANiveau = () => Object.values(donnees.cols).filter((c) => !c.v6).length;
+  if (donnees.termine && !aMettreANiveau()) {
     console.log(`${pays} : déjà terminé`);
     return cle ? completerCouverture(donnees, cle, finAu) : true;
   }
-  console.log(`${pays} : cols sur une route…`);
-  const cols = await overpass(requeteCols(pays));
-  console.log(`${pays} : ${cols.length} cols. Lieux habités…`);
+  let cols: NoeudOsm[] = [];
+  if (!donnees.termine) {
+    console.log(`${pays} : cols sur une route…`);
+    cols = await overpass(requeteCols(pays));
+    console.log(`${pays} : ${cols.length} cols.`);
+  }
+  const positions: LatLng[] = [...cols.map((n) => ({ lat: n.lat, lng: n.lon })), ...Object.values(donnees.cols)];
+  console.log(`${pays} : lieux habités…`);
   let noeudsLieux = (await lieuxGeofabrik(pays)) ?? [];
   if (!noeudsLieux.length) {
-    const dalles = dallesAutour(cols.filter((n) => !donnees.cols[`n${n.id}`]));
+    const dalles = dallesAutour(positions.map((p) => ({ lat: p.lat, lon: p.lng })));
     console.log(`${pays} : lieux par Overpass (${dalles.length} dalles)…`);
     const vus = new Set<number>();
     for (const d of dalles) {
@@ -350,38 +638,91 @@ async function construirePays(pays: string, relief: Relief, cle: string | undefi
       for (const n of await lieuxDeDalle(la, lo)) if (!vus.has(n.id) && vus.add(n.id)) noeudsLieux.push(n);
     }
   }
+  // Villages des pays voisins, pour les cols frontaliers (spec 0.6, § 2.3)
+  for (const v of VOISINS[pays] ?? []) {
+    const leurs = (await lieuxGeofabrik(v)) ?? [];
+    const gardes = lieuxPresDesCols(leurs.map((n) => ({ ...n, lng: n.lon })), positions);
+    console.log(`${pays} : ${gardes.length} lieux de ${v} près des cols`);
+    noeudsLieux = noeudsLieux.concat(gardes);
+  }
   const lieux = noeudsLieux.map(enLieu);
-  const villages = noeudsLieux.filter((n) => n.tags!.place !== 'hamlet').map(enLieu);
-  console.log(`${pays} : ${lieux.length} lieux, dont ${villages.length} villages et villes`);
+  const villages = lieux.filter((l) => l.rang >= 2);
+  const recensement = lireRecensement(pays);
+  console.log(`${pays} : ${lieux.length} lieux, dont ${villages.length} villages et villes ; ${recensement.length} montées au recensement`);
+  const lieuxEtCols = (): Lieu[] => [
+    ...lieux,
+    ...Object.values(donnees.cols).map((c) => ({ nom: c.nom, detail: 'col', lat: c.lat, lng: c.lng, altitude: c.alt }))
+  ];
 
   let faits = 0;
-  for (const n of cols) {
-    const id = `n${n.id}`;
-    if (donnees.cols[id]) continue;
+  const point = (quoi: string) => {
+    if (++faits % 10 === 0) {
+      ecrireDonnees(donnees);
+      const gardes = Object.values(donnees.cols).filter((c) => c.versants.length).length;
+      console.log(`${pays} : ${quoi} ${faits}, ${gardes} cols gardés, ${aMettreANiveau()} à mettre à niveau`);
+    }
+  };
+
+  if (!donnees.termine) {
+    const tous = lieuxEtCols();
+    for (const n of cols) {
+      const id = `n${n.id}`;
+      if (donnees.cols[id]) continue;
+      if (Date.now() > finAu) {
+        ecrireDonnees(donnees);
+        console.log(`${pays} : arrêt (durée maximale), reprise au prochain lancement`);
+        return false;
+      }
+      const ele = parseFloat((n.tags?.ele ?? '').replace(',', '.'));
+      const alt = Number.isFinite(ele) && ele > -500 && ele < 9000 ? Math.round(ele) : Math.round(await relief.altitude(n.lat, n.lon));
+      const c: ColTraite = { nom: n.tags?.['name:fr'] ?? n.tags!.name, lat: n.lat, lng: n.lon, alt, versants: [] };
+      try {
+        await traiterCol(c, villages, lieux, relief, cle, recensement, tous);
+      } catch (e) {
+        console.warn(`${pays} ${id} : ${String(e)}`);
+        continue;
+      }
+      donnees.cols[id] = c;
+      point('cols traités');
+    }
+    donnees.termine = true;
+    ecrireDonnees(donnees);
+  }
+
+  // Mise à niveau 0.6 des cols déjà calculés : les cols du recensement d'abord.
+  const tous = lieuxEtCols();
+  const connus = new Set(recensement.map((r) => normaliserNom(r.col)));
+  const ordre = Object.entries(donnees.cols)
+    .filter(([, c]) => !c.v6)
+    .sort(([, a], [, b]) => Number(connus.has(normaliserNom(b.nom))) - Number(connus.has(normaliserNom(a.nom))) || b.alt - a.alt);
+  for (const [id, c] of ordre) {
     if (Date.now() > finAu) {
       ecrireDonnees(donnees);
-      console.log(`${pays} : arrêt (durée maximale), reprise au prochain lancement`);
+      console.log(`${pays} : arrêt (durée maximale), ${aMettreANiveau()} cols à mettre à niveau au prochain lancement`);
       return false;
     }
-    const ele = parseFloat((n.tags?.ele ?? '').replace(',', '.'));
-    const alt = Number.isFinite(ele) && ele > -500 && ele < 9000 ? Math.round(ele) : Math.round(await relief.altitude(n.lat, n.lon));
     try {
-      const versants = await versantsDuCol({ lat: n.lat, lng: n.lon, alt }, villages, lieux, relief, cle);
-      donnees.cols[id] = { nom: n.tags?.['name:fr'] ?? n.tags!.name, lat: n.lat, lng: n.lon, alt, versants };
+      await traiterCol(c, villages, lieux, relief, cle, recensement, tous);
     } catch (e) {
       console.warn(`${pays} ${id} : ${String(e)}`);
       continue;
     }
-    if (++faits % 25 === 0) {
-      ecrireDonnees(donnees);
-      const gardes = Object.values(donnees.cols).filter((c) => c.versants.length).length;
-      console.log(`${pays} : ${Object.keys(donnees.cols).length}/${cols.length} cols traités, ${gardes} gardés`);
-    }
+    point('cols mis à niveau');
   }
-  donnees.termine = true;
   ecrireDonnees(donnees);
+  rapportEcartes(donnees);
   console.log(`${pays} : terminé`);
   return true;
+}
+
+/** Résumé des versants écartés, par raison (spec 0.6, § 2.4). */
+function rapportEcartes(d: DonneesPays) {
+  const parRaison = new Map<string, number>();
+  for (const c of Object.values(d.cols)) for (const e of c.ecartes ?? []) parRaison.set(e.raison, (parRaison.get(e.raison) ?? 0) + 1);
+  const versants = Object.values(d.cols).reduce((n, c) => n + c.versants.length, 0);
+  const departs = Object.values(d.cols).reduce((n, c) => n + (c.departs?.length ?? 0), 0);
+  console.log(`${d.pays} : ${versants} versants, ${departs} départs. Versants écartés :`);
+  for (const [r, n] of [...parRaison].sort((a, b) => b[1] - a[1])) console.log(`  ${r} : ${n}`);
 }
 
 /** Pays calculé sans clé Google : contrôle la couverture Street View après coup. */

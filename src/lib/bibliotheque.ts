@@ -2,8 +2,9 @@
 // Ce module sert à l'app et au script de construction (outils/bibliotheque).
 
 import { distance, lisser, type LatLng } from './geo';
+import type { DepartCompact } from './departs';
 
-export const VERSION_BIBLIOTHEQUE = 1;
+export const VERSION_BIBLIOTHEQUE = 2;
 export const LONGUEUR_MIN_M = 3000;
 export const DENIVELE_MIN_BIBLIO_M = 150;
 export const COUVERTURE_MIN = 0.95;
@@ -46,8 +47,17 @@ export interface VersantBiblio {
   couverture: number | null; // part couverte par Street View (null : pas contrôlée)
 }
 
-/** Tuile : versants de chaque col dont le sommet est dans la tuile. */
-export type TuileBibliotheque = Record<string, VersantBiblio[]>;
+/** Un col dans une tuile : ses versants et ses départs préchargés (spec 0.6, § 2.1). */
+export interface EntreeTuile {
+  v: VersantBiblio[];
+  d?: DepartCompact[];
+}
+
+/** Tuile : chaque col dont le sommet est dans la tuile (avant la 0.6 : la liste de ses versants seule). */
+export type TuileBibliotheque = Record<string, EntreeTuile | VersantBiblio[]>;
+
+export const entreeTuile = (e: EntreeTuile | VersantBiblio[] | undefined): EntreeTuile =>
+  !e ? { v: [] } : Array.isArray(e) ? { v: e } : e;
 
 export const ligneVersCol = (l: LigneIndex): ColBiblio => ({
   id: l[0],

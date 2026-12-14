@@ -5,7 +5,9 @@ import {
   decoderPolyligne,
   fiets,
   encoderPolyligne,
+  entreeTuile,
   ligneVersCol,
+  type EntreeTuile,
   type ColBiblio,
   type IndexBibliotheque,
   type TuileBibliotheque,
@@ -34,14 +36,20 @@ export function chargerIndex(fetchFn: typeof fetch = fetch): Promise<{ cols: Col
   return index;
 }
 
-export async function versantsDe(col: ColBiblio, fetchFn: typeof fetch = fetch): Promise<VersantBiblio[]> {
+export async function entreeDe(col: ColBiblio, fetchFn: typeof fetch = fetch): Promise<EntreeTuile> {
   const cle = cleTuile(col);
   let t = tuiles.get(cle);
   if (!t) {
-    t = fetchFn(`${BASE}tuiles/${cle}.json`).then((r) => (r.ok ? (r.json() as Promise<TuileBibliotheque>) : {}));
+    t = fetchFn(`${BASE}tuiles/${cle}.json`)
+      .then((r) => (r.ok ? (r.json() as Promise<TuileBibliotheque>) : {}))
+      .catch(() => ({}));
     tuiles.set(cle, t);
   }
-  return (await t)[col.id] ?? [];
+  return entreeTuile((await t)[col.id]);
+}
+
+export async function versantsDe(col: ColBiblio, fetchFn: typeof fetch = fetch): Promise<VersantBiblio[]> {
+  return (await entreeDe(col, fetchFn)).v;
 }
 
 export function normaliser(t: string): string {

@@ -7,18 +7,21 @@
   import { CLE_GOOGLE, chargerGoogleMaps, pleinEcran } from '../lib/appareil';
   import { bluetoothDisponible } from '../lib/cadence';
   import { app } from '../etat.svelte';
-  import { chargerIndex, chercherDansBiblio, monteeEnVersant, profilVersant, traceVersant, versantsDe } from '../lib/biblio';
+  import { chargerIndex, chercherDansBiblio, entreeDe, monteeEnVersant, profilVersant, traceVersant } from '../lib/biblio';
   import { classeDifficulte, COULEURS_DIFFICULTE, decoderPolyligne, type ColBiblio, type VersantBiblio } from '../lib/bibliotheque';
   import { colsFaits, MARQUES_VIDES } from '../lib/cols';
+  import { DISTANCE_MAX_KM, DISTANCE_MIN_KM, itineraireDepuis, itineraireMontee, type Itineraire } from '../lib/composition';
   import {
-    DISTANCE_MIN_KM,
-    evaluerDepart,
-    proposerDeparts,
-    proposerItineraires,
-    raisonSansAlternative,
-    type Depart,
-    type Itineraire
-  } from '../lib/composition';
+    calculerDepart,
+    choixDepuis,
+    deplier,
+    distanceEtiquette,
+    misEnAvant,
+    nomsVersants,
+    resume,
+    type ChoixSortie,
+    type Depart
+  } from '../lib/departs';
   import { chercherCol, chercherLieu, proposerMontees, type Lieu } from '../lib/recherche';
   import { preparerParcours } from '../lib/preparation';
   import { ecrireParcoursLocal, listerParcoursLocaux, listerSorties } from '../lib/stockage';
@@ -64,34 +67,37 @@
   let resultats = $derived(texte.trim().length >= 2 ? chercherDansBiblio(cols, texte, 8) : []);
   let resultatsAilleurs = $state<Lieu[] | null>(null);
 
-  // --- Fiche du col et composition
+  // --- Fiche du col, fiche du départ et sortie retenue (spec 0.6, § 3)
   let col = $state<ColBiblio | null>(null);
   let parcoursTouche = $state<Parcours | null>(null);
   let versants = $state<VersantBiblio[] | null>(null);
-  let versant = $state<VersantBiblio | null>(null);
+  let departs = $state<Depart[] | null>(null); // null : pas encore connus
+  let departsAbsents = $state(false); // col pas encore traité par la bibliothèque 0.6
   const memo = lireSortie();
   let cibleKm = $state(memo.cible);
-  let allerRetour = $state(memo.ar);
-  let departs = $state<Depart[] | null>(null);
   let depart = $state<Depart | null>(null);
+  let choix = $state<ChoixSortie | null>(null);
+  let itineraire = $state<Itineraire | null>(null);
   let autreVillage = $state('');
   let villagesTrouves = $state<Lieu[] | null>(null);
-  let itineraires = $state<Itineraire[] | null>(null);
-  let itineraire = $state<Itineraire | null>(null);
   let attente = $state<string | null>(null);
   let erreur = $state<string | null>(null);
   let pret = $state<Parcours | null>(null);
+  let noms = $derived(nomsVersants((versants ?? []).map((v) => v.depart)));
+  let pourChoix = $derived((versants ?? []).map((v, i) => ({ nom: noms[i], longueur_m: v.longueur_m, denivele_m: v.denivele_m })));
+  let choixDuDepart = $derived(depart && versants ? choixDepuis(depart, pourChoix, cibleKm * 1000) : null);
+  let resumeDeparts = $derived(departs && versants ? resume(departs, pourChoix, cibleKm * 1000) : '');
 
-  function lireSortie(): { cible: number; ar: boolean } {
+  function lireSortie(): { cible: number } {
     try {
       const m = JSON.parse(localStorage.getItem(CLE_SORTIE) ?? 'null');
-      if (m && typeof m.cible === 'number') return { cible: Math.max(DISTANCE_MIN_KM, m.cible), ar: !!m.ar };
+      if (m && typeof m.cible === 'number') return { cible: Math.min(DISTANCE_MAX_KM, Math.max(DISTANCE_MIN_KM, m.cible)) };
     } catch {
       /* rien */
     }
-    return { cible: 40, ar: false };
+    return { cible: 40 };
   }
-  $effect(() => localStorage.setItem(CLE_SORTIE, JSON.stringify({ cible: cibleKm, ar: allerRetour })));
+  $effect(() => localStorage.setItem(CLE_SORTIE, JSON.stringify({ cible: cibleKm })));
 
   const km = (m: number) => (m / 1000).toLocaleString('fr-FR', { maximumFractionDigits: 1 });
   const pct = (p: number) => p.toLocaleString('fr-FR', { maximumFractionDigits: 1 });
@@ -270,13 +276,13 @@
     if (carte) majIcones();
   });
 
-  // --- Calques temporaires (versants, départs, itinéraires)
+  // --- Calques temporaires (versants, départs, sortie retenue)
   function effacerCalques() {
     calques.forEach((c) => c.setMap(null));
     calques = [];
   }
-  function ligne(path: google.maps.LatLngLiteral[], couleur: string, epaisseur: number, z = 1) {
-    calques.push(new google.maps.Polyline({ path, map: carte, strokeColor: couleur, strokeWeight: epaisseur, strokeOpacity: 0.9, zIndex: z }));
+  function ligne(path: google.maps.LatLngLiteral[], couleur: string, epaisseur: number, z = 1, opacite = 0.9) {
+    calques.push(new google.maps.Polyline({ path, map: carte, strokeColor: couleur, strokeWeight: epaisseur, strokeOpacity: opacite, zIndex: z }));
   }
   function cadrer(points: google.maps.LatLngLiteral[]) {
     if (!carte || !points.length) return;
@@ -285,41 +291,55 @@
     carte.fitBounds(b, { top: 90, left: 40, right: 40, bottom: Math.round(window.innerHeight * 0.5) });
   }
 
+  const nomDepart = (d: Depart) => (d.pied !== null ? `Pied du versant de ${noms[d.pied] ?? d.nom}` : d.nom);
+
+  function iconeDepart(vif: boolean, choisi: boolean): google.maps.Icon {
+    const couleur = choisi ? '#ffffff' : vif ? '#6fcf8f' : '#8b97a2';
+    return {
+      url:
+        'data:image/svg+xml;charset=UTF-8,' +
+        encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="6" fill="${couleur}" stroke="#10161c" stroke-width="3"/></svg>`),
+      scaledSize: new google.maps.Size(20, 20),
+      anchor: new google.maps.Point(10, 10),
+      labelOrigin: new google.maps.Point(10, -8)
+    };
+  }
+
   function dessinerSelection() {
     if (!carte) return;
     effacerCalques();
-    if (itineraires) {
-      for (const it of itineraires) {
-        const choisi = itineraire === it;
-        ligne(it.trace, it.couleur, choisi ? 7 : 4, choisi ? 3 : 2);
-      }
+    if (!versants) return;
+    if (itineraire) {
+      ligne(itineraire.trace, itineraire.couleur, 7, 3);
+      if (depart) calques.push(new google.maps.Marker({ position: depart, map: carte, icon: iconeDepart(true, true), zIndex: 2000 }));
       return;
     }
-    if (departs && versant) {
-      ligne(traceVersant(versant), COULEURS_DIFFICULTE[classeDifficulte(versant.fiets)], 6, 2);
-      departs.forEach((d, k) => {
-        ligne(d.trace, '#3a86c8', 4, 1);
-        calques.push(
-          new google.maps.Marker({
-            position: d.lieu,
-            map: carte,
-            label: { text: String(k + 1), color: '#fff', fontWeight: '700' },
-            title: `${d.lieu.nom} : ${km(d.total_m)} km`,
-            zIndex: 2000
-          })
-        );
+    versants.forEach((v) => ligne(traceVersant(v), COULEURS_DIFFICULTE[classeDifficulte(v.fiets)], 6, 2, depart ? 0.5 : 0.9));
+    const cible = cibleKm * 1000;
+    for (const d of departs ?? []) {
+      const km = distanceEtiquette(d, pourChoix);
+      const vif = misEnAvant(d, pourChoix, cible);
+      const choisi = d === depart;
+      const m = new google.maps.Marker({
+        position: d,
+        map: carte,
+        icon: iconeDepart(vif, choisi),
+        zIndex: choisi ? 3000 : vif ? 2000 : 1000,
+        title: nomDepart(d),
+        label: {
+          text: km === null ? nomDepart(d) : `${nomDepart(d)} · ${Math.round(km / 1000)} km`,
+          className: choisi ? 'etiquette-depart choisi' : vif ? 'etiquette-depart vif' : 'etiquette-depart',
+          color: choisi ? '#10161c' : vif ? '#ffffff' : '#c9d3dc',
+          fontSize: '14px',
+          fontWeight: vif || choisi ? '700' : '500'
+        }
       });
-      return;
-    }
-    if (versants) {
-      for (const v of versants) {
-        const choisi = versant === v;
-        ligne(traceVersant(v), COULEURS_DIFFICULTE[classeDifficulte(v.fiets)], choisi ? 7 : 4, choisi ? 3 : 2);
-      }
+      m.addListener('click', () => choisirDepart(d));
+      calques.push(m);
     }
   }
   $effect(() => {
-    void [versants, versant, departs, itineraires, itineraire];
+    void [versants, departs, depart, itineraire, cibleKm, noms];
     dessinerSelection();
   });
 
@@ -327,10 +347,10 @@
   function fermerFiche() {
     col = null;
     versants = null;
-    versant = null;
     departs = null;
+    departsAbsents = false;
     depart = null;
-    itineraires = null;
+    choix = null;
     itineraire = null;
     villagesTrouves = null;
     pret = null;
@@ -344,12 +364,33 @@
     texte = '';
     resultatsAilleurs = null;
     col = c;
-    tache('Chargement des versants…', async () => {
-      const v = await versantsDe(c);
-      versants = v;
-      if (v.length) cadrer(v.flatMap((x) => traceVersant(x)));
-      else carte?.panTo(c);
+    tache('Chargement du col…', async () => {
+      const e = await entreeDe(c);
+      versants = e.v;
+      if (e.d) departs = e.d.map(deplier);
+      else await departsAuPied();
+      cadrerCol();
     });
+  }
+
+  function cadrerCol() {
+    if (!col) return;
+    const pts = [col as google.maps.LatLngLiteral, ...(versants ?? []).flatMap((x) => traceVersant(x)), ...(departs ?? [])];
+    if (pts.length > 1) cadrer(pts);
+    else carte?.panTo(col);
+  }
+
+  /** Col sans départs préchargés (pas encore traité, ou hors bibliothèque) : les pieds des versants seuls. */
+  async function departsAuPied() {
+    departsAbsents = true;
+    const vs = $state.snapshot(versants ?? []);
+    const res: Depart[] = [];
+    for (let i = 0; i < vs.length; i++) {
+      attente = `Distances depuis les pieds des versants ${i + 1}/${vs.length}…`;
+      const d = await calculerDepart(vs[i].depart, vs[i].pied, col!, vs.map((v) => v.pied));
+      res.push({ ...d, pied: i, aller_m: d.aller_m.map((x, k) => (k === i ? 0 : x)), retour_m: d.retour_m.map((x, k) => (k === i ? 0 : x)) });
+    }
+    departs = res;
   }
 
   /** Col trouvé hors de la bibliothèque : versants calculés à la volée (méthode de la 0.2). */
@@ -377,7 +418,8 @@
       });
       versants = montees.map(monteeEnVersant);
       if (col && versants.length) col = { ...col, alt: col.alt || Math.max(...montees.map((m) => m.sommet.altitude ?? 0)) };
-      if (versants.length) cadrer(versants.flatMap((x) => traceVersant(x)));
+      if (versants.length) await departsAuPied();
+      cadrerCol();
     });
   }
 
@@ -386,58 +428,63 @@
       resultatsAilleurs = await chercherCol(texte);
     });
 
-  function choisirVersant(v: VersantBiblio) {
-    versant = v;
-    departs = null;
-    depart = null;
-    itineraires = null;
+  // --- Fiche du départ (spec 0.6, § 3.2)
+  function choisirDepart(d: Depart) {
+    depart = d;
+    choix = null;
     itineraire = null;
     pret = null;
-    cadrer(traceVersant(v));
+    erreur = null;
+  }
+  function retourAuCol() {
+    depart = null;
+    choix = null;
+    itineraire = null;
+    pret = null;
+    erreur = null;
+    cadrerCol();
   }
 
-  const proposer = () =>
-    tache('Recherche des départs…', async () => {
-      departs = null;
-      itineraires = null;
-      itineraire = null;
-      depart = null;
-      departs = await proposerDeparts($state.snapshot(versant!), col!, cibleKm * 1000, allerRetour, (t) => (attente = `${t}…`));
-      if (departs.length) cadrer([...departs.map((d) => d.lieu), ...traceVersant(versant!)]);
-    });
-
   const chercherVillage = () =>
-    tache('Recherche du village…', async () => {
+    tache('Recherche du lieu…', async () => {
       villagesTrouves = await chercherLieu(autreVillage);
     });
 
-  const depuisVillage = (l: Lieu) =>
-    tache(`Calcul de l'approche depuis ${l.nom}…`, async () => {
+  const depuisLieu = (l: Lieu) =>
+    tache(`Distances depuis ${l.nom}…`, async () => {
       villagesTrouves = null;
-      const d = await evaluerDepart(l, $state.snapshot(versant!), col!, cibleKm * 1000, allerRetour);
-      if (!d) throw new Error(`Depuis ${l.nom}, la route passe par le col : choisis un autre village.`);
-      departs = [d, ...(departs ?? []).filter((x) => x.lieu.nom !== l.nom)];
-      cadrer([d.lieu, ...traceVersant(versant!)]);
+      const vs = $state.snapshot(versants ?? []);
+      const d = await calculerDepart(l.nom, l, col!, vs.map((v) => v.pied));
+      departs = [...(departs ?? []).filter((x) => !(x.nom === d.nom && x.lat === d.lat)), d];
+      autreVillage = '';
+      choisirDepart(d);
     });
 
-  const choisirDepart = (d: Depart) =>
-    tache('Calcul des itinéraires…', async () => {
-      depart = d;
-      itineraire = null;
+  // --- Sortie retenue (spec 0.6, § 3.4)
+  const choisirSortie = (c: ChoixSortie) =>
+    tache('Calcul de la sortie…', async () => {
+      choix = c;
       pret = null;
-      itineraires = await proposerItineraires(
-        col!.nom,
-        col!,
-        $state.snapshot(versant!),
-        $state.snapshot(versants ?? []),
-        $state.snapshot(d),
-        cibleKm * 1000,
-        allerRetour,
-        (t) => (attente = `${t}…`)
-      );
-      itineraire = itineraires[0] ?? null;
-      cadrer(itineraires.flatMap((i) => i.trace));
+      itineraire = await itineraireDepuis(col!.nom, col!, $state.snapshot(versants!), $state.snapshot(depart!), c);
+      cadrer(itineraire.trace);
     });
+
+  function faireMontee(i: number) {
+    depart = null;
+    choix = null;
+    pret = null;
+    erreur = null;
+    itineraire = itineraireMontee(col!.nom, col!, $state.snapshot(versants![i]), noms[i]);
+    cadrer(itineraire.trace);
+  }
+
+  function annulerSortie() {
+    itineraire = null;
+    choix = null;
+    pret = null;
+    if (depart) return;
+    cadrerCol();
+  }
 
   const preparer = () =>
     tache('Préparation…', async () => {
@@ -447,9 +494,9 @@
           id: `col-${Date.now()}`,
           nom: it.titre,
           type: 'col',
-          sous_titre: `${km(it.distance_m)} km${allerRetour ? ', aller-retour' : ''}`,
+          sous_titre: `${km(it.distance_m)} km`,
           passages: $state.snapshot(it.passages),
-          // Les montées des versants du col ont déjà leur profil : pas besoin de redemander ces altitudes (R5).
+          // Les montées des versants du col ont déjà leur profil : pas besoin de redemander ces altitudes (0.5, R5).
           profilsConnus: (versants ?? []).map((v) => ({
             trace: decoderPolyligne(v.trace),
             altitudes: [...v.profil],
@@ -461,7 +508,7 @@
           attente = total > 1 ? `${etape} : ${Math.round((fait / total) * 100)} %` : `${etape}…`;
         }
       );
-      const complet: Parcours = { ...p, colId: col!.id, aller_retour: allerRetour };
+      const complet: Parcours = { ...p, colId: col!.id, aller_retour: it.type === 'aller-retour' };
       await ecrireParcoursLocal(complet);
       pret = complet;
       await recharger();
@@ -476,7 +523,13 @@
     onDemarrer(p);
   }
 
-  const ecartTexte = (e: number) => (Math.abs(e) < 0.005 ? 'pile' : `${e > 0 ? '+' : '−'}${Math.round(Math.abs(e) * 100)} %`);
+  const ecartKm = (distance_m: number) => {
+    const e = Math.round(distance_m / 1000 - cibleKm);
+    return e === 0 ? 'pile ta distance' : `${e > 0 ? '+' : '−'}${Math.abs(e)} km`;
+  };
+  const dansLaCible = (distance_m: number) => Math.abs(distance_m - cibleKm * 1000) <= 0.1 * cibleKm * 1000;
+  const couleurChoix = (c: ChoixSortie) => (c.montee === c.descente ? '#3a86c8' : '#b05cc8');
+
   // --- Menu (spec 0.5, R2) : croix, voile, Échap et bouton retour d'Android le referment.
   function ouvrirMenu() {
     menuOuvert = true;
@@ -493,18 +546,6 @@
   function toucheMenu(ev: KeyboardEvent) {
     if (ev.key === 'Escape' && menuOuvert) fermerMenu();
   }
-  const nomItineraire = (it: Itineraire) =>
-    it.type === 'montee'
-      ? 'Montée au col'
-      : it.type === 'aller-retour'
-        ? 'Aller-retour par la même route'
-        : it.type === 'retour'
-          ? 'Retour par une autre route'
-          : `Boucle par ${it.titre.split(', boucle par ')[1]?.replace(/ \(.*\)$/, '') ?? "l'autre versant"}`;
-  const ecartKm = (it: Itineraire) => {
-    const e = Math.round(it.ecart * cibleKm);
-    return e === 0 ? 'pile ta distance' : `${e > 0 ? '+' : '−'}${Math.abs(e)} km`;
-  };
   const aller = (d: Destination) => {
     fermerMenu();
     onAller(d);
@@ -614,86 +655,82 @@
             <button class="bouton secondaire" onclick={fermerFiche}>Plus tard</button>
           </div>
         </div>
-      {:else if itineraires}
-        <h3>Itinéraires depuis {depart?.lieu.nom}</h3>
+      {:else if itineraire}
+        <h3>{itineraire.type === 'montee' ? itineraire.titre : (choix?.titre ?? itineraire.titre)}</h3>
+        {#if depart}<p class="petit">Départ : {nomDepart(depart)}</p>{/if}
+        <p class="synthese">
+          <strong>{km(itineraire.distance_m)} km</strong> · {itineraire.denivele_m} m de montée{itineraire.type === 'traversee' ? ' (deux versants)' : ''} · pente max {pct(itineraire.pente_max)} %{itineraire.couverture !== null ? ` · photos ${Math.round(itineraire.couverture * 100)} %` : ''}
+        </p>
+        <div class="boutons">
+          <button class="bouton" disabled={!!attente} onclick={preparer}>Préparer</button>
+          <button class="bouton secondaire" onclick={annulerSortie}>{depart ? 'Autres choix' : 'Retour au col'}</button>
+        </div>
+      {:else if depart && choixDuDepart}
+        <button class="lien" onclick={retourAuCol}>← Retour au col</button>
+        <h3>Départ : {nomDepart(depart)}</h3>
         <div class="liste">
-          {#each itineraires as it (it.titre)}
-            <button class="ligne-choix" class:choisie={itineraire === it} style:border-color={itineraire === it ? it.couleur : undefined} onclick={() => (itineraire = it)}>
-              <span class="pastille-couleur" style:background={it.couleur}></span>
+          {#each choixDuDepart.possibles as c (c.montee + '-' + c.descente)}
+            <button class="ligne-choix" disabled={!!attente} onclick={() => choisirSortie(c)}>
+              <span class="pastille-couleur" style:background={couleurChoix(c)}></span>
               <span class="texte">
                 <span class="titre-itineraire">
-                  <strong>{nomItineraire(it)}</strong>
-                  <strong class="distance">{km(it.distance_m)} km</strong>
+                  <strong>{c.titre}</strong>
+                  <strong class="distance">{km(c.distance_m)} km</strong>
                 </span>
                 <span class="titre-itineraire">
-                  <small>{it.denivele_m} m de montée au col · pente max {pct(it.pente_max)} %{it.couverture !== null ? ` · photos ${Math.round(it.couverture * 100)} %` : ''}</small>
-                  <small class="ecart" class:pile={Math.abs(it.ecart * cibleKm) < 1}>{ecartKm(it)}</small>
+                  <small>{c.denivele_m} m de montée{c.montee !== c.descente ? ' (deux versants)' : ' au col'}</small>
+                  <small class="ecart" class:pile={dansLaCible(c.distance_m)}>{ecartKm(c.distance_m)}</small>
                 </span>
               </span>
             </button>
           {/each}
-        </div>
-        {#if allerRetour && itineraires.length === 1 && depart && versant}<p class="raison">{raisonSansAlternative(versants ?? [], versant, depart)}</p>{/if}
-        <div class="boutons">
-          <button class="bouton" disabled={!itineraire || !!attente} onclick={preparer}>Préparer</button>
-          <button class="bouton secondaire" onclick={() => ((itineraires = null), (itineraire = null))}>Autre départ</button>
-        </div>
-      {:else if versant}
-        <h3>Ta sortie par {versant.depart}</h3>
-        <div class="reglage-sortie">
-          <label>
-            Distance voulue : <strong>{cibleKm} km</strong>
-            <input type="range" min={DISTANCE_MIN_KM} max="150" step="5" bind:value={cibleKm} />
-          </label>
-          <label class="case"><input type="checkbox" bind:checked={allerRetour} /> Aller-retour</label>
-          <button class="bouton" disabled={!!attente} onclick={proposer}>Proposer des départs</button>
-        </div>
-        {#if departs}
-          {#if departs.length}
-            <div class="liste">
-              {#each departs as d, k (d.lieu.nom + d.lieu.lat)}
-                <button class="ligne-choix" onclick={() => choisirDepart(d)}>
-                  <span class="numero">{k + 1}</span>
-                  <span class="texte">
-                    <strong>{d.lieu.nom}</strong>
-                    <small>
-                      {km(d.total_m)} km ({ecartTexte(d.ecart)}){d.approche_m ? ` · ${km(d.approche_m)} km d'approche` : ' · départ au pied'}
-                    </small>
-                  </span>
-                </button>
-              {/each}
+          {#if !choixDuDepart.possibles.length}<p class="petit">Aucune sortie possible depuis ce départ.</p>{/if}
+          {#each choixDuDepart.impossibles as c (c.titre)}
+            <div class="ligne-grise">
+              <span class="pastille-couleur grise"></span>
+              <span class="texte"><span>{c.titre}</span><small>{c.raison}</small></span>
             </div>
-          {:else}
-            <p class="petit">Aucun village ne donne une sortie à 10 % près de {cibleKm} km. Cherche un village de départ :</p>
-          {/if}
-          <div class="autre">
-            <input placeholder="Autre village de départ" bind:value={autreVillage} onkeydown={(e) => e.key === 'Enter' && chercherVillage()} />
-            <button class="bouton secondaire" onclick={chercherVillage} disabled={autreVillage.trim().length < 2}>Chercher</button>
-          </div>
-          {#each villagesTrouves ?? [] as l (l.lat + ',' + l.lng)}
-            <button class="ligne-choix" onclick={() => depuisVillage(l)}>
-              <span class="texte"><strong>{l.nom}</strong><small>{l.detail}</small></span>
-            </button>
           {/each}
-        {/if}
-        <button class="lien" onclick={() => ((versant = null), (departs = null))}>← Autres versants</button>
+        </div>
       {:else if versants}
+        <label class="curseur">
+          <span>Distance voulue : <strong>{cibleKm} km</strong></span>
+          <input type="range" min={DISTANCE_MIN_KM} max={DISTANCE_MAX_KM} step="5" bind:value={cibleKm} />
+          {#if resumeDeparts}<small>{resumeDeparts}</small>{/if}
+        </label>
+        {#if departsAbsents && versants.length}
+          <p class="petit">Les villages de ce col ne sont pas encore calculés : seuls les pieds des versants sont sur la carte. Tu peux aussi taper un village de départ.</p>
+        {/if}
         {#if !versants.length}
           <p class="petit">Aucun versant goudronné d'au moins 3 km et 150 m de dénivelé n'a été trouvé.</p>
         {/if}
         <div class="liste">
-          {#each versants as v (v.trace)}
+          {#each versants as v, i (v.trace)}
             {@const classe = classeDifficulte(v.fiets)}
-            <button class="ligne-choix versant" onclick={() => choisirVersant(v)}>
+            <div class="ligne-choix versant">
               <span class="pastille-couleur" style:background={COULEURS_DIFFICULTE[classe]}></span>
               <span class="texte">
-                <strong>Depuis {v.depart}</strong>
+                <strong>Versant de {noms[i]}</strong>
                 <small>{km(v.longueur_m)} km · {v.denivele_m} m · {pct(v.pente_moyenne)} % de moyenne · {pct(v.pente_max)} % max · {classe}</small>
               </span>
               <span class="mini-profil"><Profil points={profilVersant(v)} hauteur={44} /></span>
-            </button>
+              <button class="bouton secondaire petit-bouton" onclick={() => faireMontee(i)}>Faire cette montée</button>
+            </div>
           {/each}
         </div>
+        {#if versants.length}
+          <p class="petit">Chaque village affiche l'aller-retour par le versant le plus proche. Touche un village sur la carte pour voir toutes ses sorties.</p>
+          <div class="autre">
+            <input placeholder="Autre village de départ" bind:value={autreVillage} onkeydown={(e) => e.key === 'Enter' && autreVillage.trim().length >= 2 && chercherVillage()} />
+            <button class="bouton secondaire" onclick={chercherVillage} disabled={autreVillage.trim().length < 2 || !!attente}>Chercher</button>
+          </div>
+          {#each villagesTrouves ?? [] as l (l.lat + ',' + l.lng)}
+            <button class="ligne-choix" onclick={() => depuisLieu(l)}>
+              <span class="texte"><strong>{l.nom}</strong><small>{l.detail}</small></span>
+            </button>
+          {/each}
+          {#if villagesTrouves && !villagesTrouves.length}<p class="petit">Aucun lieu trouvé.</p>{/if}
+        {/if}
       {/if}
     </section>
   {/if}
@@ -753,12 +790,11 @@
   .marques { display: flex; align-items: center; gap: 12px; }
   .etoile { background: none; font-size: 32px; color: #f2c230; padding: 0 4px; line-height: 1; }
   .fait { display: flex; align-items: center; gap: 6px; font-size: 16px; color: var(--doux); }
-  .fait input, .case input { width: 22px; height: 22px; }
+  .fait input { width: 22px; height: 22px; }
   .fermer { background: none; font-size: 24px; color: var(--doux); padding: 4px 8px; }
   h3 { margin: 14px 0 8px; font-size: 20px; }
   .liste { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
   .ligne-choix { display: flex; align-items: center; gap: 12px; text-align: left; background: #18212a; border-radius: 14px; padding: 12px 14px; border: 2px solid transparent; }
-  .ligne-choix.choisie { border-color: #7db8ea; }
   .ligne-choix .texte { display: flex; flex-direction: column; gap: 3px; flex: 1; }
   .ligne-choix strong { font-size: 18px; }
   .ligne-choix small { font-size: 15px; color: var(--doux); }
@@ -767,13 +803,20 @@
   .titre-itineraire .distance { white-space: nowrap; }
   .ecart { white-space: nowrap; font-weight: 700; color: #f0b46a !important; }
   .ecart.pile { color: #6fcf8f !important; }
-  .raison { margin: 6px 0 0; font-size: 16px; color: var(--texte); background: #26313b; border-radius: 10px; padding: 10px 12px; }
-  .numero { width: 28px; height: 28px; border-radius: 50%; background: #c8323c; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 800; flex: none; }
+  .ligne-grise { display: flex; align-items: center; gap: 12px; background: #141b22; border: 1px dashed #2c3843; border-radius: 14px; padding: 10px 14px; color: #8b97a2; }
+  .ligne-grise .texte { display: flex; flex-direction: column; gap: 2px; }
+  .ligne-grise small { font-size: 14px; }
+  .pastille-couleur.grise { background: #3a4550; }
+  .ligne-choix.versant { flex-wrap: wrap; }
+  .petit-bouton { min-height: 48px; padding: 0 14px; font-size: 16px; }
+  .curseur { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; font-size: 17px; }
+  .curseur input[type='range'] { width: 100%; max-width: 420px; }
+  .curseur small { color: var(--doux); font-size: 15px; }
+  .synthese { font-size: 18px; margin: 6px 0 0; }
+  :global(.etiquette-depart) { background: rgba(16, 22, 28, 0.6); padding: 3px 8px; border-radius: 8px; white-space: nowrap; }
+  :global(.etiquette-depart.vif) { background: rgba(16, 22, 28, 0.9); border: 2px solid #6fcf8f; }
+  :global(.etiquette-depart.choisi) { background: #f4f6f8; }
   .mini-profil { width: 140px; flex: none; }
-  .reglage-sortie { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; font-size: 17px; }
-  .reglage-sortie label { display: flex; flex-direction: column; gap: 4px; }
-  .reglage-sortie input[type='range'] { width: 260px; }
-  .case { flex-direction: row !important; align-items: center; gap: 8px !important; }
   .autre { display: flex; gap: 10px; margin-top: 10px; }
   .autre input { flex: 1; font: inherit; font-size: 18px; padding: 10px 12px; border-radius: 10px; border: 1px solid #3a4a58; background: #10161c; color: var(--texte); }
   .boutons { display: flex; gap: 12px; margin-top: 14px; flex-wrap: wrap; }

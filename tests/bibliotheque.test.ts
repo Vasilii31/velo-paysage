@@ -74,36 +74,9 @@ describe('bibliothèque', () => {
   });
 });
 
-import {
-  approcheVoulue,
-  choisirCandidats,
-  ecartRelatif,
-  longueur,
-  passeParLeCol,
-  pointsDePassage,
-  totalSortie
-} from '../src/lib/composition';
+import { itineraireDepuis, itineraireMontee, longueur, passeParLeCol, pointsDePassage } from '../src/lib/composition';
 
 describe('composition de la sortie', () => {
-  it('approche voulue : 70 km avec une montée de 12 km', () => {
-    expect(approcheVoulue(70000, 12000, false)).toBe(58000);
-    expect(approcheVoulue(70000, 12000, true)).toBe(23000); // 2 × (23 + 12) = 70
-    expect(totalSortie(23000, 12000, true)).toBe(70000);
-    expect(ecartRelatif(77000, 70000)).toBeCloseTo(0.1);
-  });
-  it('villages candidats : à vol d’oiseau entre 55 et 95 % de l’approche, un par direction', () => {
-    const pied = { lat: 45, lng: 6 };
-    const a = (dLat: number, dLng: number, nom: string) => ({ nom, detail: '', lat: 45 + dLat, lng: 6 + dLng });
-    const lieux = [
-      a(0.09, 0, 'Nord 10 km'), // 10 km : trop près pour 20 km d'approche (< 11 km)
-      a(0.135, 0, 'Nord 15 km'),
-      a(0.14, 0, 'Nord 15,5 km'),
-      a(-0.135, 0, 'Sud 15 km'),
-      a(0, 0.3, 'Est 23 km') // trop loin (> 19 km)
-    ];
-    const c = choisirCandidats(pied, lieux, 20000);
-    expect(c.map((l) => l.nom).sort()).toEqual(['Nord 15 km', 'Sud 15 km']);
-  });
   it('points de passage tous les 2 km, et approche qui passe par le col', () => {
     const trace = Array.from({ length: 101 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // ≈ 10 km
     expect(longueur(trace)).toBeCloseTo(10007, -2);
@@ -131,7 +104,6 @@ describe('lieux depuis l’extrait OpenStreetMap', () => {
 
 import { altitudeSurProfil, CacheAltitudes } from '../src/lib/altitudes';
 import { obtenirAltitudes } from '../src/lib/preparation';
-import { partage } from '../src/lib/composition';
 
 describe('altitudes connues (spec 0.5, R5)', () => {
   const trace = Array.from({ length: 11 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // ≈ 1 km vers le nord
@@ -168,12 +140,176 @@ describe('altitudes connues (spec 0.5, R5)', () => {
   });
 });
 
-describe('retour par une autre route (spec 0.5, R3)', () => {
-  it('mesure la part d\'une trace qui suit une autre', () => {
-    const a = Array.from({ length: 21 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 }));
-    const b = Array.from({ length: 21 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: i < 10 ? 6 : 6.01 }));
-    expect(partage(a, a)).toBeCloseTo(1);
-    expect(partage(b, a)).toBeGreaterThan(0.3);
-    expect(partage(b, a)).toBeLessThan(0.6);
+
+import {
+  choixDepuis,
+  compacter,
+  departDeMatrice,
+  deplier,
+  distanceEtiquette,
+  misEnAvant,
+  nomsVersants,
+  passeParCol,
+  RAISON_APPROCHE,
+  RAISON_RETOUR,
+  RAISON_TROP_LONG,
+  RAISON_UN_VERSANT,
+  resume,
+  type Depart
+} from '../src/lib/departs';
+
+// Exemple du Col du Portillon (spec 0.6) : versant 0 = Luchon (15,5 km), versant 1 = Bossost (9,5 km).
+const VERSANTS_PORTILLON = [
+  { nom: 'Luchon', longueur_m: 15500, denivele_m: 698 },
+  { nom: 'Bossost', longueur_m: 9500, denivele_m: 580 }
+];
+const dep = (aller: number[], retour: number[], xa: boolean[] = [false, false], xr: boolean[] = [false, false]): Depart => ({
+  nom: 'X',
+  lat: 42.8,
+  lng: 0.7,
+  pied: null,
+  aller_m: aller,
+  retour_m: retour,
+  approcheParCol: xa,
+  retourParCol: xr
+});
+
+describe('départs préchargés (spec 0.6)', () => {
+  it('une route passe par le col quand elle vaut à peu près A → col → B', () => {
+    expect(passeParCol(26000, 9000, 16000)).toBe(true);
+    expect(passeParCol(20000, 30000, 16000)).toBe(false);
+    expect(passeParCol(null, 9000, 16000)).toBe(false);
+  });
+  it('départ tiré d’une matrice : distances aux pieds et drapeaux « par le col »', () => {
+    // 0 = col, 1 = pied Luchon, 2 = pied Bossost, 3 = Arres de Jos (côté Bossost)
+    const m = [
+      [0, 15500, 9500, 12000],
+      [15500, 0, 25000, 27500],
+      [9500, 25000, 0, 6000],
+      [12000, 27500, 6000, 0]
+    ];
+    const d = departDeMatrice('Arres de Jos', { lat: 42.77, lng: 0.72 }, m, 3, 0, [1, 2]);
+    expect(d.aller_m).toEqual([27500, 6000]);
+    expect(d.approcheParCol).toEqual([true, false]);
+    expect(d.retourParCol).toEqual([true, false]);
+    expect(deplier(compacter(d))).toEqual(d);
+  });
+  it('choix d’un village de la vallée : allers-retours et montée-descente, classés par écart', () => {
+    const marignac = dep([10000, 20000], [10000, 20000]);
+    const { possibles, impossibles } = choixDepuis(marignac, VERSANTS_PORTILLON, 55000);
+    expect(possibles.map((c) => [c.titre, c.distance_m])).toEqual([
+      ['Montée par Luchon, descente par Bossost', 55000],
+      ['Montée par Bossost, descente par Luchon', 55000],
+      ['Aller-retour par Luchon', 51000],
+      ['Aller-retour par Bossost', 59000]
+    ]);
+    expect(impossibles).toEqual([]);
+    expect(misEnAvant(marignac, VERSANTS_PORTILLON, 55000)).toBe(true);
+    expect(distanceEtiquette(marignac, VERSANTS_PORTILLON)).toBe(51000);
+  });
+  it('Arres de Jos : choix grisés avec leur raison', () => {
+    const arres = dep([27500, 6000], [27500, 6000], [true, false], [true, false]);
+    const { possibles, impossibles } = choixDepuis(arres, VERSANTS_PORTILLON, 55000);
+    expect(possibles.map((c) => c.titre)).toEqual(['Aller-retour par Bossost']);
+    expect(impossibles.map((c) => c.raison)).toEqual([RAISON_APPROCHE, RAISON_APPROCHE, RAISON_RETOUR]);
+    expect(distanceEtiquette(arres, VERSANTS_PORTILLON)).toBe(31000);
+  });
+  it('choix trop long, col à un seul versant', () => {
+    const loin = dep([60000], [60000]);
+    const { possibles, impossibles } = choixDepuis(loin, [VERSANTS_PORTILLON[0]], 30000);
+    expect(possibles).toEqual([]);
+    expect(impossibles.map((c) => c.raison)).toEqual([RAISON_TROP_LONG, RAISON_UN_VERSANT]);
+  });
+  it('résumé sous le curseur et noms de versants distincts', () => {
+    const marignac = dep([10000, 20000], [10000, 20000]);
+    expect(resume([marignac], VERSANTS_PORTILLON, 55000)).toBe('1 départ à ± 10 % de 55 km');
+    expect(resume([marignac], VERSANTS_PORTILLON, 100000)).toBe('Aucun départ à ± 10 % de 100 km : le plus proche est à 59 km');
+    expect(nomsVersants(['Luchon', 'Bossost', 'Luchon'])).toEqual(['Luchon', 'Bossost', 'Luchon (2)']);
+  });
+});
+
+describe('sortie retenue (spec 0.6, § 3.4)', () => {
+  const nord = Array.from({ length: 31 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // pied sud → sommet, 3 km
+  const sud = Array.from({ length: 21 }, (_, i) => ({ lat: 45.047 - i * 0.0009, lng: 6 })); // pied nord → sommet, 2 km
+  const sommet = { lat: 45.027, lng: 6 };
+  const v = (t: { lat: number; lng: number }[], couverture: number | null) => ({
+    depart: '',
+    pied: t[0],
+    alt_pied: 0,
+    longueur_m: Math.round(longueur(t)),
+    denivele_m: 300,
+    pente_moyenne: 5,
+    pente_max: 8,
+    fiets: 2,
+    trace: encoderPolyligne(t),
+    profil: [0, 300],
+    couverture
+  });
+  it('montée seule : du pied au sommet', () => {
+    const it0 = itineraireMontee('Col', sommet, v(nord, 1), 'Sud');
+    expect(it0.type).toBe('montee');
+    expect(it0.passages[0]).toEqual(nord[0]);
+    expect(it0.distance_m).toBe(v(nord, 1).longueur_m);
+  });
+  it('montée par un versant et descente par l’autre, depuis un village', async () => {
+    const village = { lat: 44.99, lng: 6 };
+    const appels: string[] = [];
+    const calcul = (async (pts: { lat: number; lng: number }[]) => {
+      appels.push(JSON.stringify(pts));
+      return pts;
+    }) as never;
+    const d = { ...dep([1100, 6000], [1100, 6000]), lat: village.lat, lng: village.lng };
+    const c = choixDepuis(d, [{ nom: 'Sud', longueur_m: 3000, denivele_m: 300 }, { nom: 'Nord', longueur_m: 2000, denivele_m: 300 }], 12000).possibles.find(
+      (x) => x.montee === 0 && x.descente === 1
+    )!;
+    const it1 = await itineraireDepuis('Col', sommet, [v(nord, 1), v(sud, 0.97)], d, c, calcul);
+    expect(it1.type).toBe('traversee');
+    expect(appels).toHaveLength(2); // approche et retour
+    expect(it1.passages[0]).toEqual(village);
+    expect(it1.passages[it1.passages.length - 1]).toEqual(village);
+    expect(it1.couverture).toBe(0.97);
+  });
+});
+
+import { candidatsMontee, departsRecensement, lieuxPresDesCols, nomVersant, type LieuB } from '../outils/bibliotheque/construire';
+
+describe('construction 0.6 : noms, départs de montée, recensement, voisins', () => {
+  const lieu = (nom: string, lat: number, lng: number, rang: number, pop = 0, altitude?: number): LieuB => ({ nom, detail: '', lat, lng, rang, pop, altitude });
+  const montee = Array.from({ length: 101 }, (_, i) => ({ lat: 42.86 - i * 0.0009, lng: 0.6 })); // 10 km vers le sud
+  it('un versant prend le nom de la plus grande localité de sa montée ou près de son pied', () => {
+    const lieux = [
+      lieu('Salles', 42.861, 0.601, 2),
+      lieu('La Duchère', 42.86, 0.6005, 1),
+      lieu('Bagnères-de-Luchon', 42.79, 0.605, 3, 2500),
+      lieu('Toulouse', 43.6, 1.44, 4, 500000)
+    ];
+    expect(nomVersant(montee, lieux)).toBe('Bagnères-de-Luchon');
+    expect(nomVersant(montee, [lieux[1]])).toBeNull(); // pas de lieu-dit
+  });
+  it('départs de montée : les 3 plus proches par direction, au moins 150 m plus bas', () => {
+    const sommet = { nom: '', detail: '', lat: 45, lng: 6, altitude: 1500 };
+    const nord = [1, 2, 3, 4].map((k) => lieu(`N${k}`, 45 + k * 0.02, 6, 2, 0, 600));
+    const haut = lieu('Haut', 44.98, 6, 2, 0, 1450);
+    const c = candidatsMontee(sommet, [...nord, haut]);
+    expect(c.map((l) => l.nom)).toEqual(['N1', 'N2', 'N3']);
+  });
+  it('recensement : départ retrouvé par son nom près du col, même si c’est un col', () => {
+    const galibier = { nom: 'Col du Galibier', lat: 45.064, lng: 6.408, alt: 2642 };
+    const rec = [
+      { col: 'Col du Galibier', depart: 'Col du Lautaret', altitude: '2642' },
+      { col: 'Col du Galibier', depart: 'Saint Michel de Maurienne', altitude: '2642' },
+      { col: 'Col de la Madeleine', depart: 'La Chambre', altitude: '1993' }
+    ];
+    const lieux = [
+      { nom: 'Col du Lautaret', detail: 'col', lat: 45.035, lng: 6.404 },
+      { nom: 'Saint-Michel-de-Maurienne', detail: '', lat: 45.22, lng: 6.47 },
+      { nom: 'Saint-Michel-de-Maurienne', detail: '', lat: 47, lng: 2 }
+    ];
+    expect(departsRecensement(galibier, rec, lieux).map((l) => l.lat)).toEqual([45.035, 45.22]);
+  });
+  it('lieux des pays voisins gardés seulement près des cols', () => {
+    const cols = [{ lat: 42.77, lng: 0.66 }];
+    const l = lieuxPresDesCols([{ lat: 42.78, lng: 0.72 }, { lat: 40.4, lng: -3.7 }], cols);
+    expect(l).toEqual([{ lat: 42.78, lng: 0.72 }]);
   });
 });

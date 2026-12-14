@@ -41,7 +41,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: outils/bibliotheque/cache
-          key: lieux-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
+          key: lieux-v6-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
       - name: Calcul des versants
         env:
           PAYS: ${{ inputs.pays }}
@@ -53,7 +53,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: outils/bibliotheque/cache
-          key: lieux-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
+          key: lieux-v6-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
         continue-on-error: true
       - name: Copie de secours des données
         if: always()
