@@ -34,12 +34,34 @@ jobs:
       - run: npm ci
       - name: Outils OpenStreetMap
         run: sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+      - name: Mois courant
+        id: mois
+        run: echo "mois=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Lieux habités déjà extraits
+        uses: actions/cache/restore@v4
+        with:
+          path: outils/bibliotheque/cache
+          key: lieux-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
       - name: Calcul des versants
         env:
           PAYS: ${{ inputs.pays }}
           DUREE_MAX: ${{ inputs.duree_max }}
           GOOGLE_MAPS_KEY: ${{ secrets.GOOGLE_MAPS_KEY }}
         run: npx tsx outils/bibliotheque/construire.ts --pays "$PAYS" --duree-max "$DUREE_MAX"
+      - name: Mise en cache des lieux
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: outils/bibliotheque/cache
+          key: lieux-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
+        continue-on-error: true
+      - name: Copie de secours des données
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: donnees-${{ github.run_id }}
+          path: outils/bibliotheque/donnees
+          retention-days: 14
       - name: Assemblage des fichiers de l'app
         if: always()
         run: npx tsx outils/bibliotheque/assembler.ts
@@ -53,5 +75,10 @@ jobs:
           git add outils/bibliotheque/donnees public/bibliotheque
           git diff --cached --quiet && exit 0
           git commit -m "Bibliothèque de cols : $PAYS"
-          for i in 1 2 3; do git pull --rebase && git push && exit 0; sleep 10; done
+          # Fichiers générés : en cas de conflit, la version qui vient d'être calculée l'emporte.
+          for i in 1 2 3; do
+            git fetch origin main && git rebase -X theirs origin/main && git push origin HEAD:main && exit 0
+            git rebase --abort 2>/dev/null || true
+            sleep 10
+          done
           exit 1

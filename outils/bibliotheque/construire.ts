@@ -297,6 +297,12 @@ export function lireLieuxGeojson(texte: string): NoeudOsm[] {
 }
 
 async function lieuxGeofabrik(pays: string): Promise<NoeudOsm[] | null> {
+  // Lieux déjà extraits (cache du workflow) : évite de retélécharger l'extrait du pays.
+  const cache = join(dirname(fileURLToPath(import.meta.url)), 'cache', `${pays}-lieux.geojsonseq`);
+  if (existsSync(cache)) {
+    console.log(`${pays} : lieux repris du cache`);
+    return lireLieuxGeojson(readFileSync(cache, 'utf8'));
+  }
   if (!osmiumDisponible()) return null;
   try {
     const index = await (await fetch('https://download.geofabrik.de/index-v1-nogeom.json')).json();
@@ -312,7 +318,10 @@ async function lieuxGeofabrik(pays: string): Promise<NoeudOsm[] | null> {
     execFileSync('curl', ['-sfL', '--retry', '3', '-o', pbf, f.properties.urls!.pbf!], { stdio: 'inherit' });
     execFileSync('osmium', ['tags-filter', pbf, 'n/place=city,town,village,hamlet', '-o', lieux, '--overwrite']);
     execFileSync('osmium', ['export', lieux, '-f', 'geojsonseq', '-a', 'id', '-o', sortie, '--overwrite']);
-    return lireLieuxGeojson(readFileSync(sortie, 'utf8'));
+    const texte = readFileSync(sortie, 'utf8');
+    mkdirSync(dirname(cache), { recursive: true });
+    writeFileSync(cache, texte);
+    return lireLieuxGeojson(texte);
   } catch (e) {
     console.warn(`${pays} : extrait Geofabrik indisponible (${String(e)}), secours par Overpass`);
     return null;
