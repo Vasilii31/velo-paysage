@@ -46,6 +46,7 @@
       <li class:meilleure={i === 0}>
         <span class="rang">{i + 1}</span>
         <span class="temps">{dureeTexte(s.duree_s)}</span>
+        {#if i === 0}<span class="medaille"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l4 6 4-6"></path><circle cx="12" cy="15" r="6"></circle></svg>Record</span>{/if}
         <span>{date(s.date)}{#if s.fictive}<em class="fictive"> fictive</em>{/if}</span>
         <span>{s.vitesseMoyenne_kmh.toLocaleString('fr-FR')} km/h · {s.cadenceMoyenne} tr/min · niveau {s.niveauMoyen.toLocaleString('fr-FR')}</span>
       </li>

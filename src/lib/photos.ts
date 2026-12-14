@@ -59,7 +59,7 @@ export function zoomDe(occ: Occurrence[], rang: number | null, d: number, zoomMa
   const debut = occ[rang].d;
   const suivant = occ[rang + 1];
   const fin = suivant && suivant.d - debut <= 60 ? suivant.d : debut + 12;
-  const prog = Math.max(0, Math.min(1.5, (d - debut) / Math.max(5, fin - debut)));
+  const prog = Math.max(0, Math.min(1, (d - debut) / Math.max(5, fin - debut)));
   return 1 + zoomMax * prog;
 }
 

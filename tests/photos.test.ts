@@ -30,7 +30,7 @@ describe('photos : passages', () => {
     const occ = occurrences(aller(5));
     expect(zoomDe(occ, 1, 10, 0.4)).toBeCloseTo(1);
     expect(zoomDe(occ, 1, 15, 0.4)).toBeCloseTo(1.2);
-    expect(zoomDe(occ, 1, 100, 0.4)).toBeCloseTo(1.6);
+    expect(zoomDe(occ, 1, 100, 0.4)).toBeCloseTo(1.4); // plus de débordement (spec 0.5, R6)
   });
 });
 

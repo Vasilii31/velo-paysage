@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { listerSorties } from '../lib/stockage';
-  import { debutMois, debutSemaine, dureeTexte, totauxDepuis, type Sortie } from '../lib/sorties';
+  import { classement, debutMois, debutSemaine, dureeTexte, totauxDepuis, type Sortie } from '../lib/sorties';
 
   let { onRetour }: { onRetour: () => void } = $props();
 
@@ -13,6 +13,10 @@
   const maintenant = new Date();
   let semaine = $derived(totauxDepuis(sorties ?? [], debutSemaine(maintenant)));
   let mois = $derived(totauxDepuis(sorties ?? [], debutMois(maintenant)));
+  // Meilleure sortie terminée de chaque parcours : elle porte la médaille (spec 0.5, R8).
+  let records = $derived(
+    new Set([...new Set((sorties ?? []).map((s) => s.parcoursId))].map((id) => classement(sorties ?? [], id)[0]?.id).filter(Boolean))
+  );
   const km = (m: number) => (m / 1000).toLocaleString('fr-FR', { maximumFractionDigits: 1 });
   const date = (iso: string) =>
     new Date(iso).toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' });
@@ -43,6 +47,7 @@
         <div>
           <strong>{s.parcoursNom}</strong>
           <span class="date">{date(s.date)}{#if s.fictive}<em class="fictive"> fictive</em>{/if}</span>
+          {#if records.has(s.id)}<span class="medaille"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l4 6 4-6"></path><circle cx="12" cy="15" r="6"></circle></svg>Record</span>{/if}
         </div>
         <div class="chiffres">
           {#if s.termine}<span class="fini">Terminé</span>{:else}<span>{km(s.distance_m)} km sur {km(s.parcoursLongueur_m)}</span>{/if}

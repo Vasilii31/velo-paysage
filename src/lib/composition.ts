@@ -3,15 +3,19 @@
 
 import { cap, distance, type LatLng } from './geo';
 import { decoderPolyligne, type VersantBiblio } from './bibliotheque';
-import { calculerTrace } from './preparation';
+import { calculerTrace, calculerTraces } from './preparation';
 import { memeVersant, villagesAutour, type Lieu } from './recherche';
 
 export const TOLERANCE_DEPART = 0.1; // ± 10 % sur la distance voulue
-export const TOLERANCE_BOUCLE = 0.15;
+export const FACTEUR_MAX = 2; // au-delà de 2 fois la distance voulue, un itinéraire n'est pas proposé (spec 0.5, R3)
+export const PARTAGE_MAX = 0.5; // un retour « par une autre route » partage moins de la moitié de l'aller
+export const ITINERAIRES_MAX = 3;
 export const DISTANCE_MIN_KM = 20;
 export const APPROCHE_MIN_M = 1500; // en dessous, on part du pied
 export const CANDIDATS_MAX = 6;
 export const COULEURS_ITINERAIRES = ['#3a86c8', '#e8912d', '#b05cc8'];
+const COULEUR_TYPE = { montee: '#3a86c8', 'aller-retour': '#3a86c8', retour: '#e8912d', boucle: '#b05cc8' } as const;
+const COULEUR_BOUCLE_2 = '#d0473f';
 
 export interface Depart {
   lieu: Lieu;
@@ -22,7 +26,7 @@ export interface Depart {
 }
 
 export interface Itineraire {
-  type: 'montee' | 'aller-retour' | 'boucle';
+  type: 'montee' | 'aller-retour' | 'retour' | 'boucle';
   titre: string;
   passages: LatLng[];
   trace: LatLng[];
@@ -31,6 +35,63 @@ export interface Itineraire {
   pente_max: number;
   couverture: number | null; // part couverte par les photos sur la montée
   couleur: string;
+  ecart: number; // écart relatif à la distance voulue
+}
+
+/** Part de la trace `t` qui suit la trace `ref` (à moins de `marge` mètres), mesurée tous les 100 m. */
+export function partage(t: LatLng[], ref: LatLng[], marge = 60): number {
+  const echantillon = pointsDePassage(t, 100);
+  if (!echantillon.length || !ref.length) return 0;
+  const refE = [ref[0], ...pointsDePassage(ref, 40), ref[ref.length - 1]];
+  let communs = 0;
+  for (const p of echantillon) if (refE.some((q) => distance(p, q) < marge)) communs++;
+  return communs / echantillon.length;
+}
+
+/** Point décalé de `d` mètres vers la gauche (+) ou la droite (−) du segment a → b, depuis son milieu. */
+function decale(a: LatLng, b: LatLng, d: number): LatLng {
+  const m = { lat: (a.lat + b.lat) / 2, lng: (a.lng + b.lng) / 2 };
+  const c = ((cap(a, b) - 90) * Math.PI) / 180;
+  const dLat = (d * Math.cos(c)) / 111_320;
+  const dLng = (d * Math.sin(c)) / (111_320 * Math.cos((m.lat * Math.PI) / 180));
+  return { lat: m.lat + dLat, lng: m.lng + dLng };
+}
+
+/**
+ * Retour du pied du col au village par une autre route que l'aller : itinéraires de rechange du serveur,
+ * puis détours par un point de chaque côté de l'aller. Le plus court qui partage moins de la moitié de l'aller.
+ */
+export async function retourAlternatif(depart: Depart, pied: LatLng, sommet: LatLng): Promise<LatLng[] | null> {
+  if (depart.approche_m === 0) return null;
+  const V = { lat: depart.lieu.lat, lng: depart.lieu.lng };
+  const candidats: LatLng[][] = [];
+  try {
+    candidats.push(...(await calculerTraces([pied, V], 'velo', true)));
+  } catch {
+    /* rien */
+  }
+  const ok = (t: LatLng[]) => !passeParLeCol(t, sommet) && partage(t, depart.trace) < PARTAGE_MAX;
+  if (!candidats.some(ok)) {
+    const ecartement = 0.3 * distance(pied, V);
+    for (const sens of [1, -1]) {
+      try {
+        candidats.push(await calculerTrace([pied, decale(pied, V, sens * ecartement), V], 'velo'));
+      } catch {
+        /* rien */
+      }
+    }
+  }
+  const bons = candidats.filter(ok).sort((a, b) => longueur(a) - longueur(b));
+  return bons[0] ?? null;
+}
+
+/** Phrase qui explique l'absence de retour différent et de boucle (spec 0.5, R3). */
+export function raisonSansAlternative(autres: VersantBiblio[], versant: VersantBiblio, depart: Depart): string {
+  const montee = decoderPolyligne(versant.trace);
+  const autresVersants = autres.filter((w) => w.trace !== versant.trace && !memeVersant(decoderPolyligne(w.trace), montee));
+  if (!autresVersants.length) return "Ce col n'a qu'un versant goudronné dans la bibliothèque.";
+  if (depart.approche_m === 0) return 'Pas de boucle raisonnable par un autre versant depuis le pied du col.';
+  return `Pas d'autre route raisonnable entre le pied du col et ${depart.lieu.nom}.`;
 }
 
 export function longueur(t: LatLng[]): number {
@@ -165,7 +226,8 @@ export async function proposerItineraires(
         passages: depuisPied ? [versant.pied, ...via, sommet] : [V, versant.pied, ...via, sommet],
         trace: [...depart.trace, ...montee],
         distance_m: depart.total_m,
-        couleur: COULEURS_ITINERAIRES[0]
+        couleur: COULEURS_ITINERAIRES[0],
+        ecart: depart.ecart
       }
     ];
   }
@@ -178,10 +240,29 @@ export async function proposerItineraires(
       passages: [...aller, ...[...aller].reverse().slice(1)],
       trace: [...depart.trace, ...montee, ...[...montee].reverse(), ...[...depart.trace].reverse()],
       distance_m: depart.total_m,
-      couleur: COULEURS_ITINERAIRES[0]
+      couleur: COULEUR_TYPE['aller-retour'],
+      ecart: depart.ecart
     }
   ];
-  const boucles: (Itineraire & { ecart: number })[] = [];
+
+  // Retour par une autre route, en redescendant le même versant.
+  progres?.('Retour par une autre route');
+  const autreRetour = await retourAlternatif(depart, versant.pied, sommet).catch(() => null);
+  if (autreRetour) {
+    const total = depart.approche_m + 2 * versant.longueur_m + longueur(autreRetour);
+    res.push({
+      ...base,
+      type: 'retour',
+      titre: `${nomCol}, retour par une autre route`,
+      passages: [...aller, ...[...via].reverse(), versant.pied, ...pointsDePassage(autreRetour), V],
+      trace: [...depart.trace, ...montee, ...[...montee].reverse(), ...autreRetour],
+      distance_m: total,
+      couleur: COULEUR_TYPE.retour,
+      ecart: ecartRelatif(total, cible_m)
+    });
+  }
+
+  const boucles: Itineraire[] = [];
   const candidats = autres.filter((w) => w.trace !== versant.trace && !memeVersant(decoderPolyligne(w.trace), montee));
   for (let i = 0; i < candidats.length; i++) {
     const w = candidats[i];
@@ -196,7 +277,7 @@ export async function proposerItineraires(
     if (passeParLeCol(retour, sommet)) continue;
     const total = depart.approche_m + versant.longueur_m + w.longueur_m + longueur(retour);
     const ecart = ecartRelatif(total, cible_m);
-    if (Math.abs(ecart) > TOLERANCE_BOUCLE) continue;
+    if (total > FACTEUR_MAX * cible_m) continue;
     boucles.push({
       ...base,
       type: 'boucle',
@@ -211,6 +292,10 @@ export async function proposerItineraires(
   boucles
     .sort((a, b) => Math.abs(a.ecart) - Math.abs(b.ecart))
     .slice(0, 2)
-    .forEach(({ ecart: _e, ...b }, k) => res.push({ ...b, couleur: COULEURS_ITINERAIRES[k + 1] }));
-  return res;
+    .forEach((b, k) => res.push({ ...b, couleur: k === 0 ? COULEUR_TYPE.boucle : COULEUR_BOUCLE_2 }));
+  // Du plus proche au plus éloigné de la distance voulue, trois au plus.
+  return res
+    .filter((it) => it.distance_m <= FACTEUR_MAX * cible_m)
+    .sort((a, b) => Math.abs(a.ecart) - Math.abs(b.ecart))
+    .slice(0, ITINERAIRES_MAX);
 }

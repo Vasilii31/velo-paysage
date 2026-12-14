@@ -7,7 +7,7 @@
   import { trousDeCouverture, TROU_M } from '../lib/preparation';
   import { SourceSimulee } from '../lib/cadence';
   import { bip, chargerGoogleMaps, garderEcranAllume, libererEcran } from '../lib/appareil';
-  import { Compteur, comparer, ecartTexte, estEnregistrable, dureeTexte, type Sortie } from '../lib/sorties';
+  import { Compteur, comparer, ecartCourse, ecartTexte, estEnregistrable, dureeTexte, positionA, reference, tempsA, type Sortie } from '../lib/sorties';
   import { ecrireSorties, listerSorties } from '../lib/stockage';
   import { app } from '../etat.svelte';
 
@@ -51,8 +51,9 @@
   let echelles = $state(Array.from({ length: nbEmplacements }, () => 1));
   let enFondu = $state(false);
   let ancien = -1; // emplacement qui s'efface pendant le fondu
-  let pretes = $state(0); // photos nettes d'avance (indicateur de simulation)
-  let sautees = $state(0);
+  let montrees = $state(0); // indicateur de simulation (spec 0.5, R6) : photos montrées en roulant
+  let manquees = $state(0); // photos passées sans être montrées en roulant
+  let apresSaut = false; // la bascule qui suit un saut de simulation ne compte pas
   const fondu = reglages.dureeFondu;
   const zoomMax = reglages.zoomPhotos / 100;
 
@@ -61,7 +62,7 @@
   let cadence = $state(0);
   let niveau = $state(reglages.niveauPlat);
   let pente = $state(0);
-  let annonce = $state<{ niveau: number; resteS: number; puis: number[] } | null>(null);
+  let annonce = $state<{ niveau: number; ecart: number; resteS: number } | null>(null);
   let enPause = $state(true);
   let capteurPerdu = $state(false);
   let termine = $state(false);
@@ -69,12 +70,67 @@
   let cadenceSimulee = $state(0);
   let trou = $state<{ de: number; a: number } | null>(null);
 
+  // --- Repères de progression et compte à rebours (spec 0.5, R7)
+  let repere = $state<string | null>(null);
+  let finRepere = 0;
+  const reperes: { d: number; texte: string }[] = [
+    { d: total / 4, texte: 'Un quart du parcours' },
+    { d: total / 2, texte: 'Mi-parcours' },
+    { d: (total * 3) / 4, texte: 'Trois quarts du parcours' }
+  ];
+  if (total > 1500) reperes.push({ d: total - 1000, texte: 'Arrivée dans 1 km' });
+  // Sommet du col avant la fin (aller-retour, boucle) : il a ses propres annonces.
+  const iSommet = pts.reduce((m, p, i) => (p.alt > pts[m].alt ? i : m), 0);
+  const dSommet = pts[iSommet].d;
+  if (P.colId && dSommet < total - 1000 && dSommet > 1500) {
+    reperes.push({ d: dSommet - 1000, texte: 'Sommet dans 1 km' }, { d: dSommet, texte: 'Sommet !' });
+  }
+  reperes.sort((a, b) => a.d - b.d);
+  let prochainRepere = 0;
+  function montrerRepere(texte: string) {
+    repere = texte;
+    finRepere = performance.now() + 5000;
+  }
+  let rebours = $derived(total - d <= 1000 && !termine ? Math.max(100, Math.ceil((total - d) / 100) * 100) : null);
+
+  // --- Course contre son meilleur temps (spec 0.5, R8)
+  const CLE_COURSE = 'velo.course.v1';
+  let ref = $state<Sortie | null>(null);
+  let courseCochee = $state(localStorage.getItem(CLE_COURSE) !== 'non');
+  let courseActive = $state(false);
+  let demarre = $state(false);
+  let decalage = 0; // simulation : après un saut, l'écart repart de zéro
+  let ecart = $state(0);
+  let dFantome = $state(0);
+  let devant: boolean | null = null;
+  function cocherCourse(ev: Event) {
+    courseCochee = (ev.currentTarget as HTMLInputElement).checked;
+    localStorage.setItem(CLE_COURSE, courseCochee ? 'oui' : 'non');
+  }
+
   // --- Mini-carte (spec 0.2, Q4)
   let miniVisible = $state(reglages.miniCarte);
   let conteneurCarte = $state<HTMLDivElement | null>(null);
   let carte: google.maps.Map | null = null;
   let faite: google.maps.Polyline | null = null;
   let point: google.maps.Marker | null = null;
+  let fantome: google.maps.Marker | null = null;
+
+  /** Icône de cycliste pour la mini-carte (rond de couleur, vélo blanc). */
+  function iconeCycliste(couleur: string): google.maps.Icon {
+    const svg =
+      `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">` +
+      `<circle cx="20" cy="20" r="18" fill="${couleur}" stroke="#fff" stroke-width="2.5"/>` +
+      `<g fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">` +
+      `<circle cx="12.5" cy="24.5" r="4.5"/><circle cx="27.5" cy="24.5" r="4.5"/>` +
+      `<path d="M12.5 24.5l5-8h7l3 8M17.5 16.5l3.5 8h-8.5M23 13h3"/></g>` +
+      `<circle cx="21" cy="11" r="2" fill="#fff"/></svg>`;
+    return {
+      url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(svg),
+      scaledSize: new google.maps.Size(34, 34),
+      anchor: new google.maps.Point(17, 17)
+    };
+  }
   let derniereMajCarte = 0;
 
   let minuterie: ReturnType<typeof setInterval> | null = null;
@@ -131,12 +187,14 @@
     const etats = emp.map((e) => ({ rang: e.rang, nette: estNette(e, t) }));
     const plan = planifier(etats, visible, ancien >= 0 ? [ancien] : [], enFondu, cible, avance, occ.length);
     if (plan.afficher !== null) {
-      sautees += plan.sautees;
+      if (apresSaut) apresSaut = false;
+      else {
+        montrees += 1;
+        manquees += plan.sautees;
+      }
       basculer(plan.afficher);
     }
     for (const c of plan.charger) charger(c.emplacement, c.rang);
-    const vr = emp[visible].rang ?? -1;
-    pretes = emp.filter((e, k) => k !== visible && e.rang !== null && e.rang > vr && estNette(e, t)).length;
 
     // Zoom avant continu ; pendant le fondu, l'ancienne photo continue de zoomer, la nouvelle part de 1.
     echelles = emp.map((e, k) => (k === visible || k === ancien ? zoomDe(occ, e.rang, d, zoomMax) : 1));
@@ -150,6 +208,10 @@
     const i = indexA(pts, d);
     faite.setPath(pts.slice(0, i + 1).filter((_, j) => j % 3 === 0 || j === i));
     point.setPosition(pts[i]);
+    if (courseActive) {
+      if (!fantome) fantome = new google.maps.Marker({ map: carte, icon: iconeCycliste('#9aa6b2'), zIndex: 1 });
+      fantome.setPosition(pts[indexA(pts, dFantome)]);
+    }
   }
 
   async function creerCarte() {
@@ -173,18 +235,10 @@
       strokeWeight: 4
     });
     faite = new google.maps.Polyline({ path: [], map: carte, strokeColor: '#3fa564', strokeWeight: 5 });
-    point = new google.maps.Marker({
-      position: pts[0],
-      map: carte,
-      icon: {
-        path: google.maps.SymbolPath.CIRCLE,
-        scale: 7,
-        fillColor: '#3a86c8',
-        fillOpacity: 1,
-        strokeColor: '#fff',
-        strokeWeight: 2
-      }
-    });
+    if (courseActive) {
+      fantome = new google.maps.Marker({ position: pts[0], map: carte, icon: iconeCycliste('#9aa6b2'), zIndex: 1 });
+    }
+    point = new google.maps.Marker({ position: pts[0], map: carte, icon: iconeCycliste('#3a86c8'), zIndex: 2 });
     majCarte(true);
   }
 
@@ -210,12 +264,17 @@
     v = vitesse(cadence, pente, reglages);
     enPause = v === 0;
 
+    if (!demarre && v > 0) {
+      demarre = true;
+      courseActive = !!ref && courseCochee;
+    }
     if (!termine && v > 0) {
       const avant = pts[indexA(pts, d)].alt;
       const dAvant = d;
       d = Math.min(total, d + v * dt);
       const apres = pts[indexA(pts, d)].alt;
       compteur.ajouter(dt, d - dAvant, apres - avant, cadence, niveau);
+      compteur.passer(d);
       if (d >= total) {
         termine = true;
         terminer();
@@ -224,6 +283,27 @@
     majPanorama();
     majCarte();
     trou = trous.find((x) => d >= x.de && d < x.a) ?? null;
+
+    // Repères : un bandeau de 5 s à chaque étape franchie.
+    while (prochainRepere < reperes.length && d >= reperes[prochainRepere].d) {
+      if (!termine) montrerRepere(reperes[prochainRepere].texte);
+      prochainRepere++;
+    }
+    if (repere && maintenant > finRepere) repere = null;
+
+    // Course : position du fantôme, écart, et bandeau quand on passe devant ou derrière.
+    if (courseActive && ref) {
+      const tc = compteur.duree + decalage;
+      dFantome = positionA(ref, tc);
+      ecart = ecartCourse(ref, d, tc);
+      if (Math.abs(ecart) >= 1 && d > 0) {
+        const maintenantDevant = ecart > 0;
+        if (devant !== null && maintenantDevant !== devant && !termine) {
+          montrerRepere(maintenantDevant ? 'Tu passes devant ton record !' : 'Ton record repasse devant');
+        }
+        devant = maintenantDevant;
+      }
+    }
 
     if (termine) {
       annonce = null; // plus d'annonce une fois arrivé
@@ -237,6 +317,9 @@
 
   onMount(async () => {
     garderEcranAllume();
+    listerSorties()
+      .then((toutes) => (ref = reference(toutes, P.id, !!simulee)))
+      .catch(() => {});
     try {
       await chargerGoogleMaps();
       arreterObservation = nettete.observer();
@@ -303,6 +386,12 @@
   async function terminer() {
     const precedentes = simulee ? [] : await listerSorties().catch(() => []);
     const s = await enregistrer(true);
+    if (courseActive && ref) {
+      const gain = ref.duree_s - (compteur.duree + decalage);
+      bravo = gain > 0 ? `Nouveau record ! ${ecartTexte(gain)} de mieux` : `${ecartTexte(-gain)} de plus que ton record`;
+      if (simulee) bravo += ' (simulation, non enregistrée)';
+      return;
+    }
     if (!s) {
       bravo = simulee ? 'Mode simulation : sortie non enregistrée.' : null;
       return;
@@ -328,6 +417,15 @@
     d = Math.max(0, Math.min(total - 1, dist));
     termine = false;
     annonceur = new Annonceur(pts, reglages); // niveau recalculé pour ce point, sans annonce
+    // Compteur de photos et course repartent de zéro (spec 0.5, R6 et R8).
+    montrees = 0;
+    manquees = 0;
+    apresSaut = true;
+    if (ref) decalage = tempsA(ref, d) - compteur.duree;
+    devant = null;
+    prochainRepere = reperes.findIndex((r) => r.d > d);
+    if (prochainRepere < 0) prochainRepere = reperes.length;
+    repere = null;
   }
   function toucherProfil(ev: MouseEvent) {
     const r = (ev.currentTarget as SVGElement).getBoundingClientRect();
@@ -355,9 +453,23 @@
 
   const km = (m: number) => (m / 1000).toLocaleString('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   const duree = (s: number) => `${Math.floor(s / 60)} min ${String(Math.floor(s % 60)).padStart(2, '0')} s`;
-  const suite = (puis: number[]) =>
-    puis.length === 1 ? `, puis ${puis[0]}` : `, puis ${puis.slice(0, -1).join(', ')} et ${puis[puis.length - 1]}`;
+  const appuis = (e: number) => (e > 0 ? `+${e}` : `−${-e}`);
+  const ecartCourt = (s: number) => {
+    const a = Math.round(Math.abs(s));
+    return a >= 60 ? `${Math.floor(a / 60)} min ${String(a % 60).padStart(2, '0')} s` : `${a} s`;
+  };
 </script>
+
+{#snippet velo()}
+  <svg viewBox="0 0 40 40" aria-hidden="true">
+    <circle cx="20" cy="20" r="18" fill="currentColor" stroke="#fff" stroke-width="2.5" />
+    <g fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12.5" cy="24.5" r="4.5" /><circle cx="27.5" cy="24.5" r="4.5" />
+      <path d="M12.5 24.5l5-8h7l3 8M17.5 16.5l3.5 8h-8.5M23 13h3" />
+    </g>
+    <circle cx="21" cy="11" r="2" fill="#fff" />
+  </svg>
+{/snippet}
 
 <div class="seance">
   {#each emp as _, k (k)}
@@ -365,7 +477,7 @@
       class="panorama"
       class:visible={visible === k}
       style:transform="scale({echelles[k]})"
-      style:transition="opacity {fondu}s ease"
+      style:transition="opacity {fondu}s ease, transform 0.1s linear"
       bind:this={emp[k].div}
     ></div>
   {/each}
@@ -388,8 +500,18 @@
   </div>
   {#if annonce}
     <div class="annonce">
-      Dans {annonce.resteS} s : niveau {annonce.niveau}{#if annonce.puis.length}<span class="puis">{suite(annonce.puis)}</span>{/if}
+      Dans {annonce.resteS} s : niveau {annonce.niveau} <span class="puis">({appuis(annonce.ecart)})</span>
     </div>
+  {/if}
+
+  {#if courseActive && demarre && !termine}
+    <div class="course" class:avance={ecart >= 0}>{ecart >= 0 ? `${ecartCourt(ecart)} d'avance` : `${ecartCourt(ecart)} de retard`}</div>
+  {/if}
+  {#if rebours !== null}
+    <div class="rebours">Arrivée dans {rebours} m</div>
+  {/if}
+  {#if repere}
+    <div class="repere">{repere}</div>
   {/if}
 
   {#if erreur}
@@ -407,7 +529,15 @@
   {:else if capteurPerdu}
     <div class="message">Capteur déconnecté – reconnexion…</div>
   {:else if enPause}
-    <div class="message">{d === 0 ? 'Pédale pour démarrer' : 'En pause – pédale pour repartir'}</div>
+    <div class="message">
+      {d === 0 && !demarre ? 'Pédale pour démarrer' : 'En pause – pédale pour repartir'}
+      {#if ref && !demarre}
+        <label class="choix-course">
+          <input type="checkbox" checked={courseCochee} onchange={cocherCourse} />
+          Course contre mon record ({dureeTexte(ref.duree_s)})
+        </label>
+      {/if}
+    </div>
   {/if}
 
   <div class="mini" class:cachee={!miniVisible && !trou} class:grande={!!trou}>
@@ -429,14 +559,20 @@
       <div><span>{pente > 0 ? '+' : ''}{pente.toFixed(0)} %</span><small>pente</small></div>
     </div>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="cadre-profil">
     <svg class="profil" class:cliquable={!!simulee} viewBox="0 0 {L} {H}" preserveAspectRatio="none" aria-label="Profil du parcours" onclick={toucherProfil}>
       {#each trous as tr (tr.de)}
         <rect x={xProfil(tr.de)} width={xProfil(tr.a - tr.de)} y="0" height={H} fill="rgba(160,170,180,0.18)" />
       {/each}
       <path d={cheminProfil} fill="rgba(255,255,255,0.25)" />
       <rect x="0" y="0" width={xProfil(d)} height={H} fill="rgba(63,165,100,0.25)" />
-      <line x1={xProfil(d)} x2={xProfil(d)} y1="0" y2={H} stroke="white" stroke-width="4" vector-effect="non-scaling-stroke" />
+      <line x1={xProfil(d)} x2={xProfil(d)} y1="0" y2={H} stroke="white" stroke-width="2" vector-effect="non-scaling-stroke" opacity="0.6" />
     </svg>
+    {#if courseActive}
+      <span class="cycliste fantome" style:left="{(dFantome / total) * 100}%" style:top="{(yProfil(pts[indexA(pts, dFantome)].alt) / H) * 100}%">{@render velo()}</span>
+    {/if}
+    <span class="cycliste" style:left="{(d / total) * 100}%" style:top="{(yProfil(pts[indexA(pts, d)].alt) / H) * 100}%">{@render velo()}</span>
+    </div>
     {#if simulee}
       <label class="simulation">
         Cadence simulée : {cadenceSimulee}
@@ -444,7 +580,7 @@
         <button class="saut" onclick={() => allerA(d - 1000)}>−1 km</button>
         <button class="saut" onclick={() => allerA(d + 1000)}>+1 km</button>
       </label>
-      <div class="indicateur">Photos prêtes d'avance : {pretes} · sautées : {sautees}</div>
+      <div class="indicateur">Photos montrées : {montrees} · manquées : {manquees}</div>
     {/if}
   </div>
 </div>
@@ -514,4 +650,27 @@
   .cliquable { cursor: pointer; }
   .indicateur { font-size: 13px; color: var(--doux); opacity: 0.8; margin-top: 4px; }
   .record { font-size: 4vh; font-weight: 700; color: #8ee0a8; }
+  .cadre-profil { position: relative; }
+  .cycliste {
+    position: absolute; width: max(28px, 4.2vh); height: max(28px, 4.2vh); transform: translate(-50%, -85%);
+    color: #3a86c8; pointer-events: none; z-index: 2;
+  }
+  .cycliste svg { width: 100%; height: 100%; display: block; }
+  .cycliste.fantome { color: #9aa6b2; opacity: 0.85; z-index: 1; }
+  .course {
+    position: absolute; top: 76px; left: 16px; z-index: 3; border-radius: 14px; padding: 8px 16px;
+    font-size: 3.6vh; font-weight: 800; background: rgba(232, 145, 45, 0.92); color: #10161c;
+  }
+  .course.avance { background: rgba(63, 165, 100, 0.92); color: #fff; }
+  .rebours {
+    position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 3;
+    background: rgba(0, 0, 0, 0.72); border-radius: 14px; padding: 8px 20px; font-size: 4vh; font-weight: 800;
+  }
+  .repere {
+    position: absolute; top: calc(16px + 8vh); left: 50%; transform: translateX(-50%); z-index: 3;
+    background: rgba(58, 134, 200, 0.92); border-radius: 16px; padding: 12px 26px; font-size: 4.5vh; font-weight: 800;
+    white-space: nowrap;
+  }
+  .choix-course { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 14px; font-size: 3vh; }
+  .choix-course input { width: 3.2vh; height: 3.2vh; }
 </style>

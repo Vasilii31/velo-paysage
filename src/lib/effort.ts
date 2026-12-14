@@ -42,30 +42,30 @@ export function vitesse(cadence: number, pente: number, r: Reglages): number {
   return (cadence / 60) * developpement(r) * facteurPente(pente);
 }
 
-export const ECART_MARCHES_S = 6; // plancher entre deux marches d'une même progression
-export const ECART_CHANGEMENT_SENS_S = 30; // entre une montée et une descente de niveau
-export const STABILITE_M = 100; // un nouveau niveau doit tenir au moins 100 m
+export const ECART_MIN_S = 10; // au moins 10 s entre deux annonces d'un seul niveau (spec 0.5, R4)
+export const TENUE_UN_NIVEAU_M = 300; // un écart d'un seul niveau doit tenir 300 m pour être annoncé
+export const TENUE_GRAND_ECART_M = 100; // un écart de deux niveaux ou plus doit tenir 100 m (pas de pic isolé)
 export const HORIZON_MAX_M = 1500; // jusqu'où l'on regarde devant
+const PAS_M = 10;
 
 export interface EtatNiveau {
   niveau: number;
-  /** Marche annoncée : niveau visé à la fin du compte à rebours, puis les marches suivantes prévues. */
-  annonce: { niveau: number; resteS: number; puis: number[] } | null;
+  /** Changement annoncé : niveau visé et appuis (+5, −7) à faire à la fin du compte à rebours. */
+  annonce: { niveau: number; ecart: number; resteS: number } | null;
   vientDeChanger: boolean;
   annonceDebute: boolean;
 }
 
 /**
- * Suit le niveau conseillé pendant la séance, une marche à la fois (spec 0.2, Q7).
- * Les marches suivent la route : on regarde devant, et une marche est annoncée dès qu'il faut
- * commencer pour atteindre le bon niveau à temps, sachant qu'il faut le délai d'annonce pour la
- * première marche et au moins 6 s entre deux marches d'une même progression.
+ * Suit le niveau conseillé pendant la séance (spec 0.5, R4).
+ * Un changement est annoncé en une seule fois, directement au niveau visé, pour tomber au moment
+ * où la pente change. Un écart d'un niveau n'est annoncé que s'il tient 300 m, et au moins 10 s
+ * après le changement précédent ; un écart de deux niveaux ou plus l'est tout de suite.
  */
 export class Annonceur {
   private niveau: number | null = null;
   private dernierChangement = -Infinity;
-  private dernierSens = 0;
-  private annonce: { niveau: number; fin: number; puis: number[] } | null = null;
+  private annonce: { niveau: number; fin: number } | null = null;
 
   constructor(
     private points: PointParcours[],
@@ -76,42 +76,39 @@ export class Annonceur {
     return niveauConseille(penteMoyenneDevant(this.points, d, LONGUEUR_PENTE_M), this.reglages);
   }
 
-  /** Niveau visé à la position x, s'il est tenu sur STABILITE_M (sinon null). */
-  private cibleStable(x: number): number | null {
-    const n = this.cible(x);
-    return this.cible(x + STABILITE_M / 2) === n && this.cible(x + STABILITE_M) === n ? n : null;
+  /** Vrai si, sur [x, x + longueur], le niveau visé reste du même côté que `sens` à au moins `ecartMin` niveaux. */
+  private tient(x: number, longueur: number, niveau: number, sens: number, ecartMin: number): boolean {
+    for (let y = x; y <= x + longueur; y += PAS_M) {
+      if ((this.cible(y) - niveau) * sens < ecartMin) return false;
+    }
+    return true;
   }
 
   /**
-   * Cherche s'il faut lancer une marche maintenant. Renvoie le sens (+1 / −1), le délai à annoncer
-   * et la suite des niveaux prévus, ou null.
+   * Prochain changement devant d : position où le nouveau niveau est atteint, et ce niveau.
+   * La pente étant moyennée sur 100 m devant, le niveau passe par des valeurs intermédiaires
+   * pendant 100 m : on vise celui du bout de cette transition.
    */
-  private prochaineMarche(d: number, v: number, t: number) {
+  private prochainChangement(d: number, horizon: number): { x: number; niveau: number } | null {
     const niveau = this.niveau!;
-    const enProgression = t - this.dernierChangement < ECART_MARCHES_S + this.reglages.delaiAnnonce;
-    const delai = enProgression && this.dernierSens !== 0 ? ECART_MARCHES_S : this.reglages.delaiAnnonce;
-    const horizon = Math.min(HORIZON_MAX_M, v * (delai + ECART_MARCHES_S * this.reglages.nombreNiveaux));
-    let sens = 0;
-    let lancer = false;
-    let extreme = niveau;
-    for (let x = d; x <= d + horizon; x += 10) {
-      const n = this.cibleStable(x);
-      if (n === null || n === niveau) continue;
-      const s = Math.sign(n - niveau);
-      if (sens === 0) sens = s;
-      if (s !== sens) break; // la route change de sens plus loin : on s'arrête là
-      const k = Math.abs(n - niveau); // marches nécessaires pour être au bon niveau en x
-      const tempsDispo = (x - d) / v;
-      const tempsNecessaire = delai + (k - 1) * ECART_MARCHES_S;
-      if (tempsDispo <= tempsNecessaire) lancer = true;
-      if (sens > 0 ? n > extreme : n < extreme) extreme = n;
+    const fin = Math.min(d + horizon, this.points[this.points.length - 1].d);
+    for (let x0 = d; x0 <= fin; x0 += PAS_M) {
+      const n0 = this.cible(x0);
+      if (n0 === niveau) continue;
+      const sens = Math.sign(n0 - niveau);
+      const vise = this.cible(x0 + LONGUEUR_PENTE_M);
+      if (Math.sign(vise - niveau) !== sens) continue; // simple bosse plus courte que 100 m
+      let x = x0;
+      while (x < x0 + LONGUEUR_PENTE_M && this.cible(x) !== vise) x += PAS_M;
+      const ecart = Math.abs(vise - niveau);
+      const ok =
+        ecart >= 2
+          ? this.tient(x, TENUE_GRAND_ECART_M, niveau, sens, 2)
+          : this.tient(x, TENUE_UN_NIVEAU_M, niveau, sens, 1);
+      if (ok) return { x, niveau: vise };
+      // Écart trop court : on cherche plus loin, après lui.
     }
-    if (!lancer || sens === 0) return null;
-    const ecartMin = sens === this.dernierSens || this.dernierSens === 0 ? ECART_MARCHES_S : ECART_CHANGEMENT_SENS_S;
-    if (t + delai - this.dernierChangement < ecartMin) return null;
-    const puis: number[] = [];
-    for (let n = niveau + 2 * sens; sens > 0 ? n <= extreme : n >= extreme; n += sens) puis.push(n);
-    return { sens, delai, puis };
+    return null;
   }
 
   /** d en mètres, v en m/s, t en secondes. */
@@ -126,17 +123,21 @@ export class Annonceur {
 
     if (this.annonce) {
       if (t >= this.annonce.fin) {
-        this.dernierSens = Math.sign(this.annonce.niveau - this.niveau);
         this.niveau = this.annonce.niveau;
         this.dernierChangement = t;
         this.annonce = null;
         vientDeChanger = true;
       }
     } else if (v > 0.5) {
-      const m = this.prochaineMarche(d, v, t);
-      if (m) {
-        this.annonce = { niveau: this.niveau + m.sens, fin: t + m.delai, puis: m.puis };
-        annonceDebute = true;
+      const delai = this.reglages.delaiAnnonce;
+      const c = this.prochainChangement(d, Math.min(HORIZON_MAX_M, v * delai + LONGUEUR_PENTE_M));
+      if (c && (c.x - d) / v <= delai) {
+        const ecart = c.niveau - this.niveau;
+        const assezLoin = Math.abs(ecart) >= 2 || t + delai - this.dernierChangement >= ECART_MIN_S;
+        if (assezLoin) {
+          this.annonce = { niveau: c.niveau, fin: t + delai };
+          annonceDebute = true;
+        }
       }
     }
 
@@ -145,8 +146,8 @@ export class Annonceur {
       annonce: this.annonce
         ? {
             niveau: this.annonce.niveau,
-            resteS: Math.max(0, Math.ceil(this.annonce.fin - t)),
-            puis: this.annonce.puis
+            ecart: this.annonce.niveau - this.niveau,
+            resteS: Math.max(0, Math.ceil(this.annonce.fin - t))
           }
         : null,
       vientDeChanger,

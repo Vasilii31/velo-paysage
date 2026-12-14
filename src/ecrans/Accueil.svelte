@@ -8,13 +8,14 @@
   import { bluetoothDisponible } from '../lib/cadence';
   import { app } from '../etat.svelte';
   import { chargerIndex, chercherDansBiblio, monteeEnVersant, profilVersant, traceVersant, versantsDe } from '../lib/biblio';
-  import { classeDifficulte, COULEURS_DIFFICULTE, type ColBiblio, type VersantBiblio } from '../lib/bibliotheque';
+  import { classeDifficulte, COULEURS_DIFFICULTE, decoderPolyligne, type ColBiblio, type VersantBiblio } from '../lib/bibliotheque';
   import { colsFaits, MARQUES_VIDES } from '../lib/cols';
   import {
     DISTANCE_MIN_KM,
     evaluerDepart,
     proposerDeparts,
     proposerItineraires,
+    raisonSansAlternative,
     type Depart,
     type Itineraire
   } from '../lib/composition';
@@ -120,8 +121,27 @@
     return {
       url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">${dessin}</svg>`),
       scaledSize: new google.maps.Size(30, 30),
-      anchor: new google.maps.Point(15, 15)
+      anchor: new google.maps.Point(15, 15),
+      labelOrigin: new google.maps.Point(15, -10)
     };
+  }
+
+  // --- Noms des cols au-dessus des points, quand ils s'affichent un par un (spec 0.5, R9)
+  const ZOOM_ETIQUETTES = 10;
+  let etiquettesVisibles = false;
+  const etiquette = (c: ColBiblio): google.maps.MarkerLabel => ({
+    text: `${c.nom} · ${c.alt.toLocaleString('fr-FR')} m`,
+    className: 'etiquette-col',
+    color: '#ffffff',
+    fontSize: '14px',
+    fontWeight: '700'
+  });
+  function majEtiquettes(force = false) {
+    if (!carte) return;
+    const voulu = (carte.getZoom() ?? 0) >= ZOOM_ETIQUETTES;
+    if (voulu === etiquettesVisibles && !force) return;
+    etiquettesVisibles = voulu;
+    for (const c of cols) marqueurs.get(c.id)?.setLabel(voulu ? etiquette(c) : null);
   }
   const ICONE_PARCOURS = () => ({
     url:
@@ -139,7 +159,12 @@
     marqueurs = new Map();
     const liste: google.maps.Marker[] = [];
     for (const c of cols) {
-      const m = new google.maps.Marker({ position: c, icon: icone(c), title: `${c.nom} (${c.alt} m)` });
+      const m = new google.maps.Marker({
+        position: c,
+        icon: icone(c),
+        title: `${c.nom} (${c.alt} m)`,
+        label: etiquettesVisibles ? etiquette(c) : undefined
+      });
       m.addListener('click', () => ouvrirCol(c));
       marqueurs.set(c.id, m);
       liste.push(m);
@@ -174,6 +199,7 @@
     paysConstruits = idx.pays;
     siens = parcours;
     faitsParSorties = colsFaits(MARQUES_VIDES, sorties, parcours);
+    etiquettesVisibles = (carte?.getZoom() ?? 0) >= ZOOM_ETIQUETTES;
     dessinerCols();
   }
 
@@ -207,6 +233,7 @@
         gestureHandling: 'greedy',
         clickableIcons: false
       });
+      carte.addListener('zoom_changed', () => majEtiquettes());
       carte.addListener('idle', () => {
         const c = carte!.getCenter();
         if (c) localStorage.setItem(CLE_VUE, JSON.stringify({ lat: c.lat(), lng: c.lng(), zoom: carte!.getZoom() }));
@@ -421,7 +448,13 @@
           nom: it.titre,
           type: 'col',
           sous_titre: `${km(it.distance_m)} km${allerRetour ? ', aller-retour' : ''}`,
-          passages: $state.snapshot(it.passages)
+          passages: $state.snapshot(it.passages),
+          // Les montées des versants du col ont déjà leur profil : pas besoin de redemander ces altitudes (R5).
+          profilsConnus: (versants ?? []).map((v) => ({
+            trace: decoderPolyligne(v.trace),
+            altitudes: [...v.profil],
+            pas_m: v.profil.length > 1 ? v.longueur_m / (v.profil.length - 1) : 200
+          }))
         },
         CLE_GOOGLE,
         (etape, fait, total) => {
@@ -444,18 +477,48 @@
   }
 
   const ecartTexte = (e: number) => (Math.abs(e) < 0.005 ? 'pile' : `${e > 0 ? '+' : '−'}${Math.round(Math.abs(e) * 100)} %`);
-  const aller = (d: Destination) => {
+  // --- Menu (spec 0.5, R2) : croix, voile, Échap et bouton retour d'Android le referment.
+  function ouvrirMenu() {
+    menuOuvert = true;
+    history.pushState({ menu: true }, '');
+  }
+  function fermerMenu() {
+    if (!menuOuvert) return;
     menuOuvert = false;
+    if (history.state?.menu) history.back();
+  }
+  function retourNavigateur() {
+    if (menuOuvert) menuOuvert = false;
+  }
+  function toucheMenu(ev: KeyboardEvent) {
+    if (ev.key === 'Escape' && menuOuvert) fermerMenu();
+  }
+  const nomItineraire = (it: Itineraire) =>
+    it.type === 'montee'
+      ? 'Montée au col'
+      : it.type === 'aller-retour'
+        ? 'Aller-retour par la même route'
+        : it.type === 'retour'
+          ? 'Retour par une autre route'
+          : `Boucle par ${it.titre.split(', boucle par ')[1]?.replace(/ \(.*\)$/, '') ?? "l'autre versant"}`;
+  const ecartKm = (it: Itineraire) => {
+    const e = Math.round(it.ecart * cibleKm);
+    return e === 0 ? 'pile ta distance' : `${e > 0 ? '+' : '−'}${Math.abs(e)} km`;
+  };
+  const aller = (d: Destination) => {
+    fermerMenu();
     onAller(d);
   };
 </script>
+
+<svelte:window onpopstate={retourNavigateur} onkeydown={toucheMenu} />
 
 <div class="ecran">
   <div class="carte" bind:this={conteneur}></div>
   {#if erreurCarte}<div class="erreur-carte">{erreurCarte}</div>{/if}
 
   <header>
-    <button class="burger" aria-label="Menu" onclick={() => (menuOuvert = true)}>
+    <button class="burger" aria-label="Menu" onclick={ouvrirMenu}>
       <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"></path></svg>
     </button>
     <div class="recherche">
@@ -555,18 +618,22 @@
         <h3>Itinéraires depuis {depart?.lieu.nom}</h3>
         <div class="liste">
           {#each itineraires as it (it.titre)}
-            <button class="ligne-choix" class:choisie={itineraire === it} onclick={() => (itineraire = it)}>
+            <button class="ligne-choix" class:choisie={itineraire === it} style:border-color={itineraire === it ? it.couleur : undefined} onclick={() => (itineraire = it)}>
               <span class="pastille-couleur" style:background={it.couleur}></span>
               <span class="texte">
-                <strong>{it.type === 'montee' ? 'Montée au col' : it.type === 'aller-retour' ? 'Aller-retour par la même route' : it.titre.split(', ').slice(1).join(', ')}</strong>
-                <small>
-                  {km(it.distance_m)} km · {it.denivele_m} m de montée au col · pente max {pct(it.pente_max)} %{it.couverture !== null ? ` · photos ${Math.round(it.couverture * 100)} % de la montée` : ''}
-                </small>
+                <span class="titre-itineraire">
+                  <strong>{nomItineraire(it)}</strong>
+                  <strong class="distance">{km(it.distance_m)} km</strong>
+                </span>
+                <span class="titre-itineraire">
+                  <small>{it.denivele_m} m de montée au col · pente max {pct(it.pente_max)} %{it.couverture !== null ? ` · photos ${Math.round(it.couverture * 100)} %` : ''}</small>
+                  <small class="ecart" class:pile={Math.abs(it.ecart * cibleKm) < 1}>{ecartKm(it)}</small>
+                </span>
               </span>
             </button>
           {/each}
         </div>
-        {#if allerRetour && itineraires.length === 1}<p class="petit">Pas de boucle par un autre versant à moins de 15 % de ta distance.</p>{/if}
+        {#if allerRetour && itineraires.length === 1 && depart && versant}<p class="raison">{raisonSansAlternative(versants ?? [], versant, depart)}</p>{/if}
         <div class="boutons">
           <button class="bouton" disabled={!itineraire || !!attente} onclick={preparer}>Préparer</button>
           <button class="bouton secondaire" onclick={() => ((itineraires = null), (itineraire = null))}>Autre départ</button>
@@ -632,9 +699,14 @@
   {/if}
 
   {#if menuOuvert}
-    <div class="voile" role="presentation" onclick={() => (menuOuvert = false)}>
+    <div class="voile" role="presentation" onclick={fermerMenu}>
       <div class="menu" role="dialog" aria-label="Menu" onclick={(e) => e.stopPropagation()} onkeydown={() => {}} tabindex="-1">
-        <h2>Vélo Paysage</h2>
+        <div class="tete-menu">
+          <h2>Vélo Paysage</h2>
+          <button class="fermer-menu" aria-label="Fermer le menu" onclick={fermerMenu}>
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+          </button>
+        </div>
         <button onclick={() => aller('bibliotheque')}>Bibliothèque</button>
         <button onclick={() => aller('parcours')}>Mes parcours</button>
         <button onclick={() => aller('favoris')}>Favoris</button>
@@ -691,6 +763,11 @@
   .ligne-choix strong { font-size: 18px; }
   .ligne-choix small { font-size: 15px; color: var(--doux); }
   .pastille-couleur { width: 16px; height: 16px; border-radius: 50%; flex: none; }
+  .titre-itineraire { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  .titre-itineraire .distance { white-space: nowrap; }
+  .ecart { white-space: nowrap; font-weight: 700; color: #f0b46a !important; }
+  .ecart.pile { color: #6fcf8f !important; }
+  .raison { margin: 6px 0 0; font-size: 16px; color: var(--texte); background: #26313b; border-radius: 10px; padding: 10px 12px; }
   .numero { width: 28px; height: 28px; border-radius: 50%; background: #c8323c; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 800; flex: none; }
   .mini-profil { width: 140px; flex: none; }
   .reglage-sortie { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; font-size: 17px; }
@@ -707,7 +784,12 @@
   .lien { background: none; text-decoration: underline; color: var(--doux); font-size: 15px; padding: 10px 0 0; }
   .voile { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 10; }
   .menu { position: absolute; top: 0; left: 0; bottom: 0; width: min(340px, 80vw); background: var(--carte); padding: 24px 18px; display: flex; flex-direction: column; gap: 6px; }
-  .menu h2 { margin: 0 0 14px; font-size: 26px; }
+  .menu h2 { margin: 0; font-size: 26px; }
+  .tete-menu { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .menu .fermer-menu { width: 52px; height: 52px; padding: 0; display: flex; align-items: center; justify-content: center; background: #18212a; }
+  :global(.etiquette-col) {
+    background: rgba(16, 22, 28, 0.82); padding: 3px 8px; border-radius: 8px; white-space: nowrap;
+  }
   .menu button { text-align: left; background: none; font-size: 22px; padding: 14px 10px; border-radius: 12px; }
   .menu button:hover { background: #18212a; }
   .menu button:disabled { opacity: 0.4; }

@@ -83,6 +83,7 @@ Le numéro de version est celui de `package.json`. Chaque version testée a son 
 - **0.3** : performances (sorties enregistrées, Mes sorties, fiche de parcours, records), sauvegarde et restauration, zoom et fondu réglables, déplacement libre en simulation, serveurs de secours pour la recherche des villages. Spec : « Vélo Paysage – Spec de la version 0.3 » (Claude Docs).
 
 - **0.4** : accueil en carte avec menu, bibliothèque mondiale de cols construite à partir d'OpenStreetMap (versants, difficulté FIETS), sortie composée selon une distance voulue (villages de départ, aller-retour, boucles par un autre versant), favoris et cols déjà faits, photos préchargées selon la vitesse et affichées seulement nettes, performances fictives en simulation. Spec : « Spec 0.4 » (Claude Docs).
+- **0.5** : changements de niveau annoncés en une fois (paliers de plusieurs niveaux, 10 s minimum entre deux changements), zoom des photos plus fluide, repères de progression (1/4, moitié, 3/4, sommet) et compte à rebours avant l'arrivée, course contre son record avec un fantôme, icônes de cycliste sur le profil et la mini-carte, noms des cols sur la carte en zoomant, croix pour fermer le menu, retour par une autre route, préparation plus rapide (profils des cols et cache d'altitudes). Spec : « Spec 0.5 – Vélo Paysage » (Claude Docs).
 
 ### Bibliothèque de cols
 

@@ -128,3 +128,52 @@ describe('lieux depuis l’extrait OpenStreetMap', () => {
     expect(lireLieuxGeojson(t)).toEqual([{ id: 123, lat: 47.7, lon: 6.83, tags: { '@id': 'n123', name: 'Malvaux', place: 'hamlet' } }]);
   });
 });
+
+import { altitudeSurProfil, CacheAltitudes } from '../src/lib/altitudes';
+import { obtenirAltitudes } from '../src/lib/preparation';
+import { partage } from '../src/lib/composition';
+
+describe('altitudes connues (spec 0.5, R5)', () => {
+  const trace = Array.from({ length: 11 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // ≈ 1 km vers le nord
+  const profil = { trace, altitudes: [100, 120, 140, 160, 180, 200], pas_m: 200 };
+  it('lit l\'altitude sur le profil d\'une montée, rien loin de la trace', () => {
+    expect(altitudeSurProfil({ lat: 45 + 5 * 0.0009, lng: 6.0001 }, profil)).toBeCloseTo(150, 0);
+    expect(altitudeSurProfil({ lat: 45.5, lng: 6 }, profil)).toBeNull();
+  });
+  it('le cache rend une altitude obtenue à moins de 25 m', () => {
+    const memoire = new Map<string, string>();
+    const st = { getItem: (k: string) => memoire.get(k) ?? null, setItem: (k: string, v: string) => void memoire.set(k, v) };
+    new CacheAltitudes(st).ajouter([{ lat: 45, lng: 6 }], [321]);
+    const relu = new CacheAltitudes(st);
+    expect(relu.chercher({ lat: 45.0001, lng: 6 })).toBe(321);
+    expect(relu.chercher({ lat: 45.001, lng: 6 })).toBeNull();
+  });
+  it('ne demande à Open-Meteo que les altitudes inconnues, une tous les 100 m', async () => {
+    const pts = Array.from({ length: 301 }, (_, i) => ({ lat: 45 + i * 0.00009, lng: 6 })); // 3 km, un point tous les 10 m
+    const demandes: number[] = [];
+    const ancien = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => {
+      const n = new URL(url).searchParams.get('latitude')!.split(',').length;
+      demandes.push(n);
+      return { ok: true, status: 200, json: async () => ({ elevation: Array(n).fill(500) }) };
+    }) as never;
+    try {
+      const alt = await obtenirAltitudes(pts, undefined, [profil], null);
+      expect(alt.length).toBe(301);
+      expect(alt[50]).toBeCloseTo(150, 0); // sur la montée connue
+      expect(demandes.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(21); // 31 points tous les 100 m, dont ~11 connus
+    } finally {
+      globalThis.fetch = ancien;
+    }
+  });
+});
+
+describe('retour par une autre route (spec 0.5, R3)', () => {
+  it('mesure la part d\'une trace qui suit une autre', () => {
+    const a = Array.from({ length: 21 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 }));
+    const b = Array.from({ length: 21 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: i < 10 ? 6 : 6.01 }));
+    expect(partage(a, a)).toBeCloseTo(1);
+    expect(partage(b, a)).toBeGreaterThan(0.3);
+    expect(partage(b, a)).toBeLessThan(0.6);
+  });
+});

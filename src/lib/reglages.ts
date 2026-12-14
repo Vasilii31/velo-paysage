@@ -27,7 +27,7 @@ export const REGLAGES_DEFAUT: Reglages = {
   son: true,
   simulation: false,
   miniCarte: true,
-  zoomPhotos: 35,
+  zoomPhotos: 15,
   dureeFondu: 1.2,
   photosAvance: 0
 };
@@ -70,7 +70,15 @@ export function normaliser(r: Reglages): Reglages {
 export function chargerReglages(stockage: Pick<Storage, 'getItem'> = localStorage): Reglages {
   try {
     const brut = stockage.getItem(CLE);
-    if (brut) return normaliser({ ...REGLAGES_DEFAUT, ...JSON.parse(brut) });
+    if (brut) {
+      const lu = JSON.parse(brut);
+      // 0.5 (R6) : l'ancien zoom par défaut de 35 % devient 15 %, une seule fois.
+      if (!lu.zoomV05) {
+        if (lu.zoomPhotos === 35) lu.zoomPhotos = 15;
+        lu.zoomV05 = true;
+      }
+      return normaliser({ ...REGLAGES_DEFAUT, ...lu });
+    }
     // Reprise des réglages de la 0.1 : on garde vitesse, annonce, son et simulation.
     const ancien = stockage.getItem(CLE_V1);
     if (ancien) {
@@ -91,6 +99,6 @@ export function chargerReglages(stockage: Pick<Storage, 'getItem'> = localStorag
 
 export function sauverReglages(r: Reglages, stockage: Pick<Storage, 'setItem'> = localStorage): Reglages {
   const propre = normaliser(r);
-  stockage.setItem(CLE, JSON.stringify(propre));
+  stockage.setItem(CLE, JSON.stringify({ ...propre, zoomV05: true }));
   return propre;
 }

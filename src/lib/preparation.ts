@@ -2,6 +2,7 @@
 // Faite une seule fois par parcours, puis gardée sur l'appareil.
 
 import { cap, corrigerRelief, denivelePositif, distance, reechantillonner, type LatLng } from './geo';
+import { altitudeSurProfil, CacheAltitudes, type ProfilConnu } from './altitudes';
 import { VERSION_PARCOURS, type Parcours, type PointParcours, type TypeParcours } from './parcours';
 
 export const PAS_M = 10; // un point tous les 10 m
@@ -21,6 +22,8 @@ export interface Demande {
   type: TypeParcours;
   sous_titre?: string;
   passages: LatLng[];
+  /** Montées dont l'altitude est déjà connue (profil des cols de la bibliothèque, spec 0.5, R5). */
+  profilsConnus?: ProfilConnu[];
 }
 
 // --- Étapes réseau ----------------------------------------------------------
@@ -32,18 +35,26 @@ export type ProfilItineraire = 'velo' | 'voiture';
  * « voiture » sert de variante qui reste sur les routes (mieux photographiées par Google).
  */
 export async function calculerTrace(passages: LatLng[], profil: ProfilItineraire = 'velo'): Promise<LatLng[]> {
+  return (await calculerTraces(passages, profil, false))[0];
+}
+
+/** Comme calculerTrace, avec les itinéraires de rechange que propose le serveur (spec 0.5, R3). */
+export async function calculerTraces(passages: LatLng[], profil: ProfilItineraire = 'velo', alternatives = true): Promise<LatLng[][]> {
   const coords = passages.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
   const serveur = profil === 'velo' ? 'routed-bike' : 'routed-car';
-  const url = `https://routing.openstreetmap.de/${serveur}/route/v1/driving/${coords}?overview=full&geometries=geojson`;
+  const plus = alternatives && passages.length === 2 ? '&alternatives=3' : '';
+  const url = `https://routing.openstreetmap.de/${serveur}/route/v1/driving/${coords}?overview=full&geometries=geojson${plus}`;
   const rep = await fetch(url);
   if (!rep.ok) throw new Error(`Calcul d'itinéraire impossible (${rep.status})`);
   const json = await rep.json();
-  const ligne: [number, number][] | undefined = json?.routes?.[0]?.geometry?.coordinates;
-  if (!ligne?.length) throw new Error('Aucun itinéraire trouvé entre ces points');
-  return ligne.map(([lng, lat]) => ({ lat, lng }));
+  const routes = ((json?.routes ?? []) as { geometry?: { coordinates?: [number, number][] } }[])
+    .map((r) => r.geometry?.coordinates ?? [])
+    .filter((l) => l.length);
+  if (!routes.length) throw new Error('Aucun itinéraire trouvé entre ces points');
+  return routes.map((l) => l.map(([lng, lat]) => ({ lat, lng })));
 }
 
-export const PAS_ALTITUDE = 5; // une altitude demandée tous les 5 points (50 m) : le relief source est à 90 m
+export const PAS_ALTITUDE = 10; // une altitude tous les 10 points (100 m) : le relief source est à 90 m (spec 0.5, R5)
 
 /** Indices des points dont on demande l'altitude : un sur `pas`, plus le dernier. */
 export function indicesAltitude(n: number, pas = PAS_ALTITUDE): number[] {
@@ -103,14 +114,33 @@ export async function altitudesDe(points: LatLng[], progres?: Progression): Prom
   return valeurs;
 }
 
-/** Altitudes de tous les points (espacés de 10 m) : une demandée tous les 50 m, puis interpolées. */
-export async function obtenirAltitudes(points: LatLng[], progres?: Progression): Promise<number[]> {
+/**
+ * Altitudes de tous les points (espacés de 10 m) : une tous les 100 m, puis interpolées.
+ * Chacune vient d'abord d'un profil connu (montée d'un col), puis des altitudes déjà obtenues
+ * sur la tablette ; seules les autres sont demandées à Open-Meteo (spec 0.5, R5).
+ */
+export async function obtenirAltitudes(
+  points: LatLng[],
+  progres?: Progression,
+  profils: ProfilConnu[] = [],
+  cache: CacheAltitudes | null = new CacheAltitudes()
+): Promise<number[]> {
   const indices = indicesAltitude(points.length);
-  const valeurs = await altitudesDe(
-    indices.map((k) => points[k]),
-    progres
-  );
-  return interpolerAltitudes(points.length, indices, valeurs);
+  const valeurs: (number | null)[] = indices.map((k) => {
+    for (const pr of profils) {
+      const a = altitudeSurProfil(points[k], pr);
+      if (a !== null) return a;
+    }
+    return cache?.chercher(points[k]) ?? null;
+  });
+  const manquants = indices.filter((_, j) => valeurs[j] === null).map((k) => points[k]);
+  if (manquants.length) {
+    const lues = await altitudesDe(manquants, progres);
+    cache?.ajouter(manquants, lues);
+    let m = 0;
+    for (let j = 0; j < valeurs.length; j++) if (valeurs[j] === null) valeurs[j] = lues[m++];
+  }
+  return interpolerAltitudes(points.length, indices, valeurs as number[]);
 }
 
 /** Réponse utile de l'API de métadonnées Street View. */
@@ -292,7 +322,7 @@ async function traceEtPhotos(
 
 export async function preparerParcours(entree: Demande, cle: string, progres?: Progression): Promise<Parcours> {
   // Copie simple (les objets réactifs de l'interface ne peuvent pas être enregistrés tels quels).
-  const demande: Demande = { ...entree, passages: entree.passages.map((p) => ({ lat: p.lat, lng: p.lng })) };
+  const demande: Demande = { ...entree, passages: entree.passages.map((p) => ({ lat: p.lat, lng: p.lng })), profilsConnus: undefined };
   progres?.('Itinéraire', 0, 1);
   let choix = await traceEtPhotos(demande.passages, 'velo', cle, progres);
   const avertissements: string[] = [];
@@ -310,7 +340,8 @@ export async function preparerParcours(entree: Demande, cle: string, progres?: P
   }
   const altitudes = await obtenirAltitudes(
     choix.echantillons.map((e) => e.p),
-    progres
+    progres,
+    entree.profilsConnus ?? []
   );
   return construireParcours(demande, choix.echantillons, altitudes, choix.panos, avertissements);
 }

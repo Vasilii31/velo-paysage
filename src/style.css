@@ -33,3 +33,9 @@ button {
 
 /* Performances fictives (spec 0.4, § 6) */
 .fictive { color: #9aa6b1; font-style: italic; font-weight: 400; font-size: 0.9em; }
+
+/* Médaille de la sortie record (spec 0.5, R8) */
+.medaille {
+  display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; padding: 2px 8px; border-radius: 8px;
+  background: #e5b53a; color: #10161c; font-size: 14px; font-weight: 800; vertical-align: middle;
+}

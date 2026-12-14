@@ -98,52 +98,56 @@ function profilTest(pente: (d: number) => number, longueur = 3000): PointParcour
 function rouler(pts: PointParcours[], v: number, duree: number) {
   const a = new Annonceur(pts, R);
   const changements: { t: number; d: number; niveau: number }[] = [];
-  const annonces: { d: number; puis: number[] }[] = [];
+  const annonces: { d: number; niveau: number; ecart: number }[] = [];
   let d = 0;
   for (let t = 0; t < duree; t += 0.5) {
     const e = a.maj(d, v, t);
-    if (e.annonceDebute && e.annonce) annonces.push({ d, puis: e.annonce.puis });
+    if (e.annonceDebute && e.annonce) annonces.push({ d, niveau: e.annonce.niveau, ecart: e.annonce.ecart });
     if (e.vientDeChanger) changements.push({ t, d, niveau: e.niveau });
     d += v * 0.5;
   }
   return { changements, annonces };
 }
 
-describe('annonceur', () => {
-  it('côte à 4 % : deux marches (4 puis 5), le niveau 5 atteint au pied de la côte', () => {
-    const { changements, annonces } = rouler(parcoursTest(), 4, 400);
-    expect(changements.slice(0, 2).map((c) => c.niveau)).toEqual([4, 5]);
-    expect(changements[1].d).toBeLessThanOrEqual(1000);
-    expect(changements[1].t - changements[0].t).toBeGreaterThanOrEqual(6);
-    expect(annonces[0].puis).toEqual([5]); // « niveau 4, puis 5 »
-  });
-  it('rampe brutale à 8 % : un niveau à la fois, 6 s au moins entre deux marches, à temps', () => {
+describe('annonceur (spec 0.5, R4)', () => {
+  it('rampe brutale à 8 % : une seule annonce, directement au bon niveau, au pied de la rampe', () => {
     const pts = profilTest((d) => (d >= 1000 && d < 2500 ? 8 : 0));
-    const { changements } = rouler(pts, 4, 500);
-    const montee = changements.filter((c) => c.d < 1500);
-    expect(montee.map((c) => c.niveau)).toEqual([4, 5, 6, 7]);
-    for (let i = 1; i < montee.length; i++) expect(montee[i].t - montee[i - 1].t).toBeGreaterThanOrEqual(6);
-    expect(montee[montee.length - 1].d).toBeLessThanOrEqual(1010);
-  });
-  it('les marches suivent une côte qui se raidit doucement', () => {
-    // la pente monte de 0 à 8 % sur 800 m
-    const pts = profilTest((d) => (d < 1000 ? 0 : d < 1800 ? ((d - 1000) / 800) * 8 : 8), 3000);
-    const { changements } = rouler(pts, 4, 600);
+    const { changements, annonces } = rouler(pts, 4, 500);
     const montee = changements.filter((c) => c.d < 2000);
-    expect(montee.map((c) => c.niveau)).toEqual([4, 5, 6, 7]);
-    // étalées le long de la rampe, pas toutes au pied
-    expect(montee[3].t - montee[0].t).toBeGreaterThan(60);
+    expect(montee.map((c) => c.niveau)).toEqual([niveauConseille(8, R)]);
+    expect(annonces[0].ecart).toBe(niveauConseille(8, R) - R.niveauPlat);
+    expect(Math.abs(montee[0].d - 1000)).toBeLessThanOrEqual(60);
   });
-  it('30 s au moins entre deux changements de sens', () => {
-    const pts = profilTest((d) => (Math.floor(d / 150) % 2 === 0 ? 0 : 6));
+  it('au sommet : une seule annonce vers le niveau de descente', () => {
+    const pts = profilTest((d) => (d < 1500 ? 8 : -8), 3000);
     const { changements } = rouler(pts, 5, 600);
-    for (let i = 2; i < changements.length; i++) {
-      const sensAvant = Math.sign(changements[i - 1].niveau - (changements[i - 2]?.niveau ?? 3));
-      const sens = Math.sign(changements[i].niveau - changements[i - 1].niveau);
-      if (sens !== sensAvant) expect(changements[i].t - changements[i - 1].t).toBeGreaterThanOrEqual(30);
-    }
+    const descente = changements.filter((c) => c.d > 1000);
+    expect(descente.map((c) => c.niveau)).toEqual([niveauConseille(-8, R)]);
+    expect(Math.abs(descente[0].d - 1500)).toBeLessThanOrEqual(60);
+  });
+  it('les petits replats de 100 m dans une montée ne changent pas le niveau', () => {
+    // montée à 7 %, avec un replat à 5 % de 100 m tous les 500 m
+    const pts = profilTest((d) => (d < 500 ? 0 : d % 500 < 100 ? 5 : 7), 4000);
+    const { changements } = rouler(pts, 4, 1000);
+    expect(changements.filter((c) => c.d > 700).length).toBe(0);
+  });
+  it('un écart d\'un niveau est annoncé s\'il tient 300 m, pas s\'il dure 200 m', () => {
+    const p1 = (8 / (R.niveauCote - R.niveauPlat)) * 0.5 + 10 / (R.niveauCote - R.niveauPlat); // ≈ +1 niveau
+    const court = profilTest((d) => (d >= 1000 && d < 1200 ? p1 : 0));
+    expect(rouler(court, 4, 600).changements.length).toBe(0);
+    const long = profilTest((d) => (d >= 1000 && d < 1600 ? p1 : 0));
+    const { changements } = rouler(long, 4, 600);
+    expect(changements[0].niveau).toBe(R.niveauPlat + 1);
+  });
+  it('au moins 10 s entre deux annonces d\'un seul niveau', () => {
+    const pas = 10 / (R.niveauCote - R.niveauPlat);
+    // pente qui monte d'un niveau tous les 300 m
+    const pts = profilTest((d) => Math.floor(d / 300) * pas, 3000);
+    const { changements } = rouler(pts, 8, 400);
+    expect(changements.length).toBeGreaterThan(2);
     for (let i = 1; i < changements.length; i++) {
-      expect(Math.abs(changements[i].niveau - changements[i - 1].niveau)).toBe(1);
+      if (Math.abs(changements[i].niveau - changements[i - 1].niveau) === 1)
+        expect(changements[i].t - changements[i - 1].t).toBeGreaterThanOrEqual(10);
     }
   });
 });
@@ -379,5 +383,43 @@ describe('villages : serveurs de secours', () => {
     const v = await villagesAutour({ lat: 44.17, lng: 5.28 }, 30000, faux);
     expect(v.map((x) => x.nom)).toEqual(['Bédoin']);
     expect(appels).toEqual(SERVEURS_OVERPASS.slice(0, 2));
+  });
+});
+
+import { ecartCourse, passagesFictifs, positionA, reference, tempsA, Compteur as Compteur05 } from '../src/lib/sorties';
+
+describe('course contre le record (spec 0.5, R8)', () => {
+  const ref = {
+    id: 'r', date: '2026-12-01T10:00:00', parcoursId: 'p', parcoursNom: 'P', parcoursLongueur_m: 300,
+    distance_m: 300, duree_s: 90, montee_m: 0, vitesseMoyenne_kmh: 12, cadenceMoyenne: 60, niveauMoyen: 3,
+    termine: true, passages: [0, 20, 50, 90]
+  };
+  it('temps et position de la référence', () => {
+    expect(tempsA(ref, 150)).toBeCloseTo(35);
+    expect(positionA(ref, 35)).toBeCloseTo(150);
+    expect(positionA(ref, 200)).toBe(300);
+    expect(ecartCourse(ref, 150, 30)).toBeCloseTo(5); // 5 s d'avance
+  });
+  it('référence : la plus rapide terminée avec passages, fictives seulement en simulation', () => {
+    const fictive = { ...ref, id: 'f', duree_s: 60, fictive: true };
+    const sans = { ...ref, id: 's', duree_s: 50, passages: undefined };
+    expect(reference([ref, fictive, sans], 'p', false)?.id).toBe('r');
+    expect(reference([ref, fictive, sans], 'p', true)?.id).toBe('f');
+    expect(reference([{ ...ref, termine: false }], 'p', false)).toBeNull();
+  });
+  it('le compteur note un passage tous les 100 m', () => {
+    const c = new Compteur05();
+    c.ajouter(10, 150, 0, 60, 3);
+    c.passer(150);
+    c.ajouter(10, 100, 0, 60, 3);
+    c.passer(250);
+    expect(c.passages).toEqual([0, 10, 20]);
+  });
+  it('les passages fictifs suivent le relief : plus lents en montée', () => {
+    const pts = profilTest((d) => (d < 1000 ? 0 : 8), 2000);
+    const p = { id: 'x', nom: 'x', longueur_m: 2000, denivele_positif_m: 80, points: pts } as never;
+    const { temps } = passagesFictifs(p, R, 1, () => 0.5);
+    expect(temps.length).toBe(21);
+    expect(temps[20] - temps[19]).toBeGreaterThan((temps[5] - temps[4]) * 1.5);
   });
 });
