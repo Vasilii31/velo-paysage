@@ -13,9 +13,14 @@ on:
         description: "Minutes de calcul au maximum"
         required: true
         default: "320"
+      passes:
+        description: "Passes supplémentaires lancées d'elles-mêmes s'il reste du travail"
+        required: false
+        default: "0"
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: bibliotheque
@@ -43,6 +48,7 @@ jobs:
           path: outils/bibliotheque/cache
           key: lieux-v6-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
       - name: Calcul des versants
+        id: calcul
         env:
           PAYS: ${{ inputs.pays }}
           DUREE_MAX: ${{ inputs.duree_max }}
@@ -82,3 +88,13 @@ jobs:
             sleep 10
           done
           exit 1
+      - name: Passe suivante
+        if: steps.calcul.outputs.suite == 'oui' && inputs.passes != '' && inputs.passes != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAYS: ${{ inputs.pays }}
+          DUREE_MAX: ${{ inputs.duree_max }}
+          PASSES: ${{ inputs.passes }}
+        run: |
+          gh api -X POST "repos/${{ github.repository }}/actions/workflows/bibliotheque.yml/dispatches" \
+            -f ref=main -f "inputs[pays]=$PAYS" -f "inputs[duree_max]=$DUREE_MAX" -f "inputs[passes]=$((PASSES - 1))"

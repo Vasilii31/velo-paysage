@@ -313,3 +313,19 @@ describe('construction 0.6 : noms, départs de montée, recensement, voisins', (
     expect(l).toEqual([{ lat: 42.78, lng: 0.72 }]);
   });
 });
+
+import { debutDeLaPente } from '../src/lib/bibliotheque';
+import { plusLoinDansLaMemeVallee } from '../outils/bibliotheque/construire';
+describe('pied au début de la vraie pente (spec 0.6, T4)', () => {
+  it('saute le fond de vallée presque plat', () => {
+    const plat = Array.from({ length: 30 }, (_, i) => 540 + i * 2); // 6 km à 1 %
+    const pente = Array.from({ length: 40 }, (_, i) => 600 + i * 14); // 8 km à 7 %
+    expect(debutDeLaPente([...plat, ...pente], 200)).toBeGreaterThanOrEqual(25);
+    expect(debutDeLaPente(pente, 200)).toBe(0);
+  });
+  it('un village plus loin dans la même direction qu’un pied connu est sauté', () => {
+    const col = { lat: 42.77, lng: 0.66 };
+    expect(plusLoinDansLaMemeVallee(col, { lat: 42.9, lng: 0.75 }, { lat: 42.81, lng: 0.7 })).toBe(true);
+    expect(plusLoinDansLaMemeVallee(col, { lat: 42.7, lng: 0.66 }, { lat: 42.81, lng: 0.7 })).toBe(false);
+  });
+});

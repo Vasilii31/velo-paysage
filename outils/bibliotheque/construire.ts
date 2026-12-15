@@ -7,7 +7,7 @@
 // d'environnement GOOGLE_MAPS_KEY est définie. Reprise possible : chaque col traité est noté dans
 // outils/bibliotheque/donnees/<PAYS>.json, qui est enregistré régulièrement.
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -28,6 +28,7 @@ import { lireCsv, normaliserNom } from './texte';
 import { photoAcceptable, type MetaPano } from '../../src/lib/preparation';
 import {
   analyserMontee,
+  versantSansFondDeVallee,
   COUVERTURE_MIN,
   decoderPolyligne,
   encoderPolyligne,
@@ -49,7 +50,7 @@ export interface ColTraite {
   versants: VersantBiblio[];
   departs?: DepartCompact[]; // spec 0.6, § 2.1
   ecartes?: Ecarte[]; // versants écartés et pourquoi (construction seulement)
-  v6?: boolean; // traité avec les règles de la 0.6
+  v6?: number | boolean; // version des règles de la 0.6 appliquées (VERSION_COL)
 }
 export interface DonneesPays {
   pays: string;
@@ -264,6 +265,12 @@ export function nomVersant(trace: LatLng[], lieux: LieuB[]): string | null {
   return best?.l.nom ?? null;
 }
 
+/** Un village plus loin du col qu'un pied connu, dans la même direction (± 20°), redonnerait sans doute ce versant. */
+export function plusLoinDansLaMemeVallee(col: LatLng, c: LatLng, pied: LatLng): boolean {
+  const ecart = Math.abs(((cap(col, c) - cap(col, pied) + 540) % 360) - 180);
+  return ecart <= 20 && distance(col, c) > distance(col, pied);
+}
+
 /** Départs de montée à essayer : les 3 plus proches villages par direction, au moins 150 m plus bas. */
 export function candidatsMontee(sommet: Lieu, villages: Lieu[], parSecteur = PAR_SECTEUR): Lieu[] {
   const alt = sommet.altitude ?? -Infinity;
@@ -318,13 +325,12 @@ export async function versantsDuCol(
   const sommet: Lieu = { nom: '', detail: '', lat: col.lat, lng: col.lng, altitude: col.alt };
   const candidats = [...autresDeparts, ...candidatsMontee(sommet, proches)];
   const ecartes: Ecarte[] = [];
-  const trouves: { v: VersantBiblio; trace: LatLng[]; nouveau: boolean }[] = existants.map((v) => ({
-    v,
-    trace: decoderPolyligne(v.trace),
-    nouveau: false
-  }));
+  const trouves: { v: VersantBiblio; trace: LatLng[]; nouveau: boolean }[] = existants.map((brut) => {
+    const v = versantSansFondDeVallee(brut, col.alt);
+    return { v, trace: decoderPolyligne(v.trace), nouveau: false };
+  });
   for (const c of candidats) {
-    if (trouves.some((t) => distanceTrace(c, t.trace) < PRES_D_UN_VERSANT_M)) continue;
+    if (trouves.some((t) => distanceTrace(c, t.trace) < PRES_D_UN_VERSANT_M || plusLoinDansLaMemeVallee(col, c, t.v.pied))) continue;
     const route = await itineraire(c, col);
     if (!route) {
       ecartes.push({ depart: c.nom, raison: 'route introuvable' });
@@ -351,7 +357,7 @@ export async function versantsDuCol(
     }
     const trace = ech.slice(a.debut).map((e) => e.p);
     const pied = trace[0];
-    const versant: VersantBiblio = {
+    const brut: VersantBiblio = {
       depart: c.nom,
       pied: { lat: +pied.lat.toFixed(5), lng: +pied.lng.toFixed(5) },
       alt_pied: Math.round(alt[a.debut]),
@@ -364,14 +370,17 @@ export async function versantsDuCol(
       profil: alt.slice(a.debut).filter((_, i) => i % 4 === 0).map(Math.round),
       couverture: null
     };
-    const doublon = trouves.findIndex((t) => memeVersant(t.trace, trace));
+    // Le pied est au début de la vraie pente, pas au fond de la vallée (spec 0.6, T4).
+    const versant = versantSansFondDeVallee(brut, col.alt);
+    const traceV = versant === brut ? trace : decoderPolyligne(versant.trace);
+    const doublon = trouves.findIndex((t) => memeVersant(t.trace, traceV));
     if (doublon >= 0) {
       ecartes.push({ depart: c.nom, raison: 'doublon' });
       const t = trouves[doublon];
-      if (t.nouveau && versant.denivele_m > t.v.denivele_m) trouves[doublon] = { v: versant, trace, nouveau: true };
+      if (t.nouveau && versant.denivele_m > t.v.denivele_m) trouves[doublon] = { v: versant, trace: traceV, nouveau: true };
       continue;
     }
-    trouves.push({ v: versant, trace, nouveau: true });
+    trouves.push({ v: versant, trace: traceV, nouveau: true });
   }
   const versants: VersantBiblio[] = [];
   for (const t of trouves) {
@@ -394,6 +403,8 @@ export async function versantsDuCol(
 
 // --- Départs préchargés autour d'un col (spec 0.6, § 2.1)
 
+/** Version des règles de traitement d'un col (2 : pied au début de la pente, 15/12). */
+export const VERSION_COL = 2;
 const POOL_MAX = 60;
 
 /** Garde d'abord les plus proches de chaque direction (jusqu'à `parSecteur`), puis les plus importants. */
@@ -523,6 +534,16 @@ export function lireLieuxGeojson(texte: string): NoeudOsm[] {
   return res;
 }
 
+/** Lieux obtenus par Overpass : gardés dans le cache du workflow comme ceux de Geofabrik. */
+function ecrireCacheLieux(pays: string, noeuds: NoeudOsm[]) {
+  const cache = join(ICI, 'cache', `${pays}-lieux.geojsonseq`);
+  mkdirSync(dirname(cache), { recursive: true });
+  const lignes = noeuds.map((n) =>
+    JSON.stringify({ type: 'Feature', geometry: { type: 'Point', coordinates: [n.lon, n.lat] }, properties: { ...n.tags, '@id': `n${n.id}` } })
+  );
+  writeFileSync(cache, lignes.join('\n') + '\n');
+}
+
 async function lieuxGeofabrik(pays: string): Promise<NoeudOsm[] | null> {
   // Lieux déjà extraits (cache du workflow) : évite de retélécharger l'extrait du pays.
   const cache = join(dirname(fileURLToPath(import.meta.url)), 'cache', `${pays}-lieux.geojsonseq`);
@@ -532,7 +553,10 @@ async function lieuxGeofabrik(pays: string): Promise<NoeudOsm[] | null> {
   }
   if (!osmiumDisponible()) return null;
   try {
-    const index = await (await fetch('https://download.geofabrik.de/index-v1-nogeom.json')).json();
+    // curl plutôt que fetch : fetch échoue parfois vers Geofabrik depuis les machines de GitHub.
+    const index = JSON.parse(
+      execFileSync('curl', ['-sfL', '--retry', '3', 'https://download.geofabrik.de/index-v1-nogeom.json'], { encoding: 'utf8', maxBuffer: 64 << 20 })
+    );
     const f = (index.features as { properties: Record<string, unknown> & { urls?: { pbf?: string } } }[]).find(
       (x) => (x.properties['iso3166-1:alpha2'] as string[] | undefined)?.includes(pays) && x.properties.urls?.pbf
     );
@@ -609,12 +633,12 @@ async function traiterCol(
   const departs = await departsDuCol(c, versants, villages);
   if (departs === null) throw new Error('matrice de distances indisponible');
   c.departs = departs;
-  c.v6 = true;
+  c.v6 = VERSION_COL;
 }
 
 async function construirePays(pays: string, relief: Relief, cle: string | undefined, finAu: number): Promise<boolean> {
   const donnees = lireDonnees(pays);
-  const aMettreANiveau = () => Object.values(donnees.cols).filter((c) => !c.v6).length;
+  const aMettreANiveau = () => Object.values(donnees.cols).filter((c) => c.v6 !== VERSION_COL).length;
   if (donnees.termine && !aMettreANiveau()) {
     console.log(`${pays} : déjà terminé`);
     return cle ? completerCouverture(donnees, cle, finAu) : true;
@@ -632,11 +656,16 @@ async function construirePays(pays: string, relief: Relief, cle: string | undefi
     const dalles = dallesAutour(positions.map((p) => ({ lat: p.lat, lon: p.lng })));
     console.log(`${pays} : lieux par Overpass (${dalles.length} dalles)…`);
     const vus = new Set<number>();
+    let complet = true;
     for (const d of dalles) {
-      if (Date.now() > finAu) break;
+      if (Date.now() > finAu) {
+        complet = false;
+        break;
+      }
       const [la, lo] = d.split(',').map(Number);
       for (const n of await lieuxDeDalle(la, lo)) if (!vus.has(n.id) && vus.add(n.id)) noeudsLieux.push(n);
     }
+    if (complet && noeudsLieux.length) ecrireCacheLieux(pays, noeudsLieux);
   }
   // Villages des pays voisins, pour les cols frontaliers (spec 0.6, § 2.3)
   for (const v of VOISINS[pays] ?? []) {
@@ -693,7 +722,7 @@ async function construirePays(pays: string, relief: Relief, cle: string | undefi
   const tous = lieuxEtCols();
   const connus = new Set(recensement.map((r) => normaliserNom(r.col)));
   const ordre = Object.entries(donnees.cols)
-    .filter(([, c]) => !c.v6)
+    .filter(([, c]) => c.v6 !== VERSION_COL)
     .sort(([, a], [, b]) => Number(connus.has(normaliserNom(b.nom))) - Number(connus.has(normaliserNom(a.nom))) || b.alt - a.alt);
   for (const [id, c] of ordre) {
     if (Date.now() > finAu) {
@@ -772,10 +801,16 @@ async function principal() {
   const cle = process.env.GOOGLE_MAPS_KEY || undefined;
   if (!cle) console.warn('Pas de GOOGLE_MAPS_KEY : la couverture Street View ne sera pas contrôlée.');
   const relief = new Relief();
+  let toutFini = true;
   for (const p of pays) {
     const fini = await construirePays(p, relief, cle, finAu);
-    if (!fini) break;
+    if (!fini) {
+      toutFini = false;
+      break;
+    }
   }
+  // Le workflow relance une passe tant qu'il reste du travail (spec 0.6, § 2.6).
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `suite=${toutFini ? 'non' : 'oui'}\n`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

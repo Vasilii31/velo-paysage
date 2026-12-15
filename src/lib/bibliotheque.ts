@@ -201,3 +201,41 @@ export function plusProche<T extends LatLng>(p: LatLng, lieux: T[]): T | null {
   }
   return best;
 }
+
+/**
+ * Début de la vraie pente (spec 0.6, R4 de la 0.5) : on saute le fond de vallée presque plat avant la montée,
+ * tant que les 2 km suivants montent de moins de 3 %. `alt` : altitudes espacées de `pas` mètres.
+ */
+export const PENTE_DEBUT_MIN = 0.03;
+export function debutDeLaPente(alt: number[], pas: number, fenetre_m = 2000): number {
+  const n = Math.max(1, Math.round(fenetre_m / pas));
+  for (let i = 0; i + n < alt.length; i++) if ((alt[i + n] - alt[i]) / (n * pas) >= PENTE_DEBUT_MIN) return i;
+  return 0;
+}
+
+/** Versant raccourci à son début de pente (profil tous les 200 m, trace tous les 50 m environ). */
+export function versantSansFondDeVallee(v: VersantBiblio, altSommet: number): VersantBiblio {
+  const pasProfil = v.profil.length > 1 ? v.longueur_m / (v.profil.length - 1) : 200;
+  const k = debutDeLaPente(v.profil, pasProfil);
+  if (k * pasProfil < 1000) return v; // moins de 1 km de plat : on garde le versant tel quel
+  const trace = decoderPolyligne(v.trace);
+  const j = Math.min(trace.length - 2, Math.round((k * pasProfil) / 50));
+  const profil = v.profil.slice(k);
+  const longueur_m = Math.round(v.longueur_m - k * pasProfil);
+  let denivele_m = 0;
+  for (let i = 1; i < profil.length; i++) denivele_m += Math.max(0, profil[i] - profil[i - 1]);
+  denivele_m = Math.round(Math.max(denivele_m, profil[profil.length - 1] - profil[0]));
+  if (!garderVersant({ longueur_m, denivele_m })) return v; // ce qui resterait est trop court
+  const pied = trace[j];
+  return {
+    ...v,
+    pied: { lat: +pied.lat.toFixed(5), lng: +pied.lng.toFixed(5) },
+    alt_pied: profil[0],
+    longueur_m,
+    denivele_m,
+    pente_moyenne: Math.round(((profil[profil.length - 1] - profil[0]) / longueur_m) * 1000) / 10,
+    fiets: fiets(denivele_m, longueur_m, altSommet),
+    trace: encoderPolyligne(trace.slice(j)),
+    profil
+  };
+}
