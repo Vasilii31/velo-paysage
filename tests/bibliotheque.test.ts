@@ -74,15 +74,31 @@ describe('bibliothèque', () => {
   });
 });
 
-import { itineraireDepuis, itineraireMontee, longueur, passeParLeCol, pointsDePassage } from '../src/lib/composition';
+import { dureeTexte, longueur, sortieDeVersants } from '../src/lib/composition';
+import { REGLAGES_DEFAUT } from '../src/lib/reglages';
 
-describe('composition de la sortie', () => {
-  it('points de passage tous les 2 km, et approche qui passe par le col', () => {
-    const trace = Array.from({ length: 101 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // ≈ 10 km
-    expect(longueur(trace)).toBeCloseTo(10007, -2);
-    expect(pointsDePassage(trace)).toHaveLength(5);
-    expect(passeParLeCol(trace, { lat: 45.045, lng: 6.002 })).toBe(true);
-    expect(passeParLeCol(trace, { lat: 45.045, lng: 6.02 })).toBe(false);
+describe('sortie de versants (spec 0.7, § 2)', () => {
+  const nord = Array.from({ length: 31 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // pied sud → sommet, 3 km
+  const sud = Array.from({ length: 21 }, (_, i) => ({ lat: 45.045 - i * 0.0009, lng: 6 })); // pied nord → sommet, 2 km
+  const v = (t: { lat: number; lng: number }[]) => ({
+    depart: '', pied: t[0], alt_pied: 0, longueur_m: Math.round(longueur(t)), denivele_m: 300,
+    pente_moyenne: 6, pente_max: 8, fiets: 2, trace: encoderPolyligne(t), profil: [0, 300], couverture: 1
+  });
+  it('montée seule : du pied au sommet, la séance s’arrête au sommet', () => {
+    const s0 = sortieDeVersants('Col', [v(nord), v(sud)], ['Sud', 'Nord'], 0, null, REGLAGES_DEFAUT);
+    expect(s0.titre).toBe('Col : montée par Sud');
+    expect(s0.distance_m).toBe(v(nord).longueur_m);
+    expect(s0.trace[0]).toEqual(nord[0]);
+    expect(s0.duree_s).toBeGreaterThan(0);
+  });
+  it('montée puis descente par l’autre versant : distance totale, dénivelé de la montée seule', () => {
+    const s1 = sortieDeVersants('Col', [v(nord), v(sud)], ['Sud', 'Nord'], 0, 1, REGLAGES_DEFAUT);
+    expect(s1.titre).toBe('Col : montée par Sud, descente par Nord');
+    expect(s1.distance_m).toBe(v(nord).longueur_m + v(sud).longueur_m);
+    expect(s1.denivele_m).toBe(300);
+    expect(s1.trace[s1.trace.length - 1]).toEqual(sud[0]); // arrivée au pied de l’autre versant
+    expect(dureeTexte(3900)).toBe('1 h 05');
+    expect(dureeTexte(2700)).toBe('45 min');
   });
 });
 
@@ -228,49 +244,6 @@ describe('départs préchargés (spec 0.6)', () => {
   });
 });
 
-describe('sortie retenue (spec 0.6, § 3.4)', () => {
-  const nord = Array.from({ length: 31 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // pied sud → sommet, 3 km
-  const sud = Array.from({ length: 21 }, (_, i) => ({ lat: 45.047 - i * 0.0009, lng: 6 })); // pied nord → sommet, 2 km
-  const sommet = { lat: 45.027, lng: 6 };
-  const v = (t: { lat: number; lng: number }[], couverture: number | null) => ({
-    depart: '',
-    pied: t[0],
-    alt_pied: 0,
-    longueur_m: Math.round(longueur(t)),
-    denivele_m: 300,
-    pente_moyenne: 5,
-    pente_max: 8,
-    fiets: 2,
-    trace: encoderPolyligne(t),
-    profil: [0, 300],
-    couverture
-  });
-  it('montée seule : du pied au sommet', () => {
-    const it0 = itineraireMontee('Col', sommet, v(nord, 1), 'Sud');
-    expect(it0.type).toBe('montee');
-    expect(it0.passages[0]).toEqual(nord[0]);
-    expect(it0.distance_m).toBe(v(nord, 1).longueur_m);
-  });
-  it('montée par un versant et descente par l’autre, depuis un village', async () => {
-    const village = { lat: 44.99, lng: 6 };
-    const appels: string[] = [];
-    const calcul = (async (pts: { lat: number; lng: number }[]) => {
-      appels.push(JSON.stringify(pts));
-      return pts;
-    }) as never;
-    const d = { ...dep([1100, 6000], [1100, 6000]), lat: village.lat, lng: village.lng };
-    const c = choixDepuis(d, [{ nom: 'Sud', longueur_m: 3000, denivele_m: 300 }, { nom: 'Nord', longueur_m: 2000, denivele_m: 300 }], 12000).possibles.find(
-      (x) => x.montee === 0 && x.descente === 1
-    )!;
-    const it1 = await itineraireDepuis('Col', sommet, [v(nord, 1), v(sud, 0.97)], d, c, calcul);
-    expect(it1.type).toBe('traversee');
-    expect(appels).toHaveLength(2); // approche et retour
-    expect(it1.passages[0]).toEqual(village);
-    expect(it1.passages[it1.passages.length - 1]).toEqual(village);
-    expect(it1.couverture).toBe(0.97);
-  });
-});
-
 import { candidatsMontee, departsRecensement, lieuxPresDesCols, nomVersant, type LieuB } from '../outils/bibliotheque/construire';
 
 describe('construction 0.6 : noms, départs de montée, recensement, voisins', () => {
@@ -327,5 +300,40 @@ describe('pied au début de la vraie pente (spec 0.6, T4)', () => {
     const col = { lat: 42.77, lng: 0.66 };
     expect(plusLoinDansLaMemeVallee(col, { lat: 42.9, lng: 0.75 }, { lat: 42.81, lng: 0.7 })).toBe(true);
     expect(plusLoinDansLaMemeVallee(col, { lat: 42.7, lng: 0.66 }, { lat: 42.81, lng: 0.7 })).toBe(false);
+  });
+});
+
+import { altitudeSurFraction, echantillonsDeVersants } from '../src/lib/preparation';
+import { simplifierTrace } from '../src/lib/bibliotheque';
+import { idLivre } from '../outils/parcours/livrer';
+
+describe('0.7 : génération depuis les versants, tracés simplifiés, parcours livrés', () => {
+  const montee = Array.from({ length: 31 }, (_, i) => ({ lat: 45 + i * 0.0009, lng: 6 })); // 3 km vers le nord
+  const autre = Array.from({ length: 21 }, (_, i) => ({ lat: 45.045 - i * 0.0009, lng: 6.0001 })); // pied nord → sommet
+  it('altitudes prises sur le profil, sans réseau', () => {
+    expect(altitudeSurFraction([1000, 1200, 1300], 0.25)).toBeCloseTo(1100);
+    const { echantillons, altitudes } = echantillonsDeVersants([{ trace: montee, profil: [1000, 1300], sens: 'montee' }]);
+    expect(echantillons.length).toBeGreaterThan(290);
+    expect(altitudes[0]).toBeCloseTo(1000);
+    expect(altitudes[altitudes.length - 1]).toBeCloseTo(1300);
+  });
+  it('montée puis descente : le sommet une seule fois, la descente redescend au pied de l’autre versant', () => {
+    const { echantillons, altitudes } = echantillonsDeVersants([
+      { trace: montee, profil: [1000, 1300], sens: 'montee' },
+      { trace: autre, profil: [1100, 1300], sens: 'descente' }
+    ]);
+    const iSommet = altitudes.indexOf(Math.max(...altitudes));
+    expect(altitudes[iSommet]).toBeCloseTo(1300);
+    expect(altitudes[altitudes.length - 1]).toBeCloseTo(1100);
+    for (let i = 1; i < echantillons.length; i++) expect(echantillons[i].d).toBeGreaterThan(echantillons[i - 1].d);
+    expect(echantillons[echantillons.length - 1].p.lat).toBeCloseTo(45.045, 3);
+  });
+  it('tracé simplifié pour la carte : une ligne droite se réduit à ses extrémités, un virage reste', () => {
+    expect(simplifierTrace(montee)).toHaveLength(2);
+    const virage = [...montee, { lat: 45.027, lng: 6.01 }];
+    expect(simplifierTrace(virage)).toHaveLength(3);
+  });
+  it('identifiant d’un parcours livré sans accents', () => {
+    expect(idLivre({ col: 'n1', montee: 'Bagnères-de-Luchon', descente: 'Bossòst' })).toBe('livre-n1-bagneres-de-luchon-bossost');
   });
 });

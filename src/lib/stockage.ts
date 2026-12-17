@@ -136,3 +136,41 @@ export async function chargerParcours(id: string): Promise<Parcours | null> {
   }
   return null;
 }
+
+/**
+ * Parcours livrés avec l'app (spec 0.7, § 6) : copiés une fois dans les parcours de l'appareil, où ils se
+ * suppriment comme les autres. Un parcours déjà copié n'est jamais recopié, même supprimé.
+ */
+const CLE_LIVRES = 'velo.livres.v1';
+export async function importerParcoursLivres(fetchFn: typeof fetch = fetch): Promise<number> {
+  let deja: string[] = [];
+  try {
+    deja = JSON.parse(localStorage.getItem(CLE_LIVRES) ?? '[]');
+  } catch {
+    deja = [];
+  }
+  let liste: { id: string }[];
+  try {
+    const rep = await fetchFn(`${import.meta.env.BASE_URL}parcours/index.json`);
+    if (!rep.ok || !rep.headers.get('content-type')?.includes('json')) return 0;
+    liste = await rep.json();
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  for (const { id } of liste) {
+    if (deja.includes(id)) continue;
+    try {
+      const rep = await fetchFn(`${import.meta.env.BASE_URL}parcours/${id}.json`);
+      if (!rep.ok) continue;
+      const p = (await rep.json()) as Parcours;
+      if (!(await lireParcoursLocal(id).catch(() => null))) await ecrireParcoursLocal(p);
+      deja.push(id);
+      localStorage.setItem(CLE_LIVRES, JSON.stringify(deja));
+      n++;
+    } catch {
+      /* réessayé au prochain lancement */
+    }
+  }
+  return n;
+}

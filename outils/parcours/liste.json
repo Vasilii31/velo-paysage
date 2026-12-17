@@ -1,0 +1,11 @@
+[
+  { "col": "n825513502", "montee": "Bagnères-de-Luchon" },
+  { "col": "n2269075093", "montee": "Adervielle" },
+  { "col": "n261767485", "montee": "Luz-Saint-Sauveur" },
+  { "col": "n308005311", "montee": "Laruns" },
+  { "col": "n13905263414", "montee": "Bédoin" },
+  { "col": "n5541498001", "montee": "Saint-Michel-de-Maurienne" },
+  { "col": "n7615546180", "montee": "Menton" },
+  { "col": "n825513502", "montee": "Bagnères-de-Luchon", "descente": "Bossòst" },
+  { "col": "n261767485", "montee": "Luz-Saint-Sauveur", "descente": "Campan" }
+]

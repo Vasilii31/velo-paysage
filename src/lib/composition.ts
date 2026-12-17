@@ -1,25 +1,22 @@
-// Composition d'une sortie autour d'un col (spec 0.6, § 3) : à partir d'un départ préchargé et d'un choix
-// (aller-retour par un versant, ou montée par un versant et descente par un autre), ou la montée seule.
+// Sortie autour d'un col (spec 0.7, § 2) : la montée d'un versant, seule ou suivie de la descente
+// d'un autre versant. Tout vient de la bibliothèque : aucun calcul d'itinéraire.
 
 import { decoderPolyligne, type VersantBiblio } from './bibliotheque';
-import type { ChoixSortie, Depart } from './departs';
 import { distance, type LatLng } from './geo';
-import { calculerTrace } from './preparation';
+import { vitesse } from './effort';
+import type { Reglages } from './reglages';
 
-export const DISTANCE_MIN_KM = 10; // spec 0.6, R5
-export const DISTANCE_MAX_KM = 150;
-export const COULEUR_TYPE = { montee: '#3a86c8', 'aller-retour': '#3a86c8', traversee: '#b05cc8' } as const;
+export const CADENCE_ESTIMATION = 60; // tours/min pour la durée estimée du résumé
 
-export interface Itineraire {
-  type: 'montee' | 'aller-retour' | 'traversee';
-  titre: string;
-  passages: LatLng[];
-  trace: LatLng[];
+export interface Sortie {
+  montee: number; // indice du versant monté
+  descente: number | null; // indice du versant descendu, null : la séance s'arrête au sommet
+  titre: string; // « Col du Portillon : montée par Bossòst, descente par Bagnères-de-Luchon »
+  sous_titre: string; // « montée par Bossòst, descente par … »
+  trace: LatLng[]; // pour la carte (tracés de la tuile)
   distance_m: number;
-  denivele_m: number; // montées au col (les approches ne sont pas comptées)
-  pente_max: number;
-  couverture: number | null; // part couverte par les photos sur les montées
-  couleur: string;
+  denivele_m: number; // montée seule (la descente se fait au niveau 1)
+  duree_s: number | null; // estimée à 60 tr/min, null sans réglages
 }
 
 export function longueur(t: LatLng[]): number {
@@ -28,87 +25,39 @@ export function longueur(t: LatLng[]): number {
   return l;
 }
 
-/** Points de passage tous les `pas` mètres le long d'une trace (pour suivre la même route). */
-export function pointsDePassage(trace: LatLng[], pas = 2000): LatLng[] {
-  const res: LatLng[] = [];
-  let cumul = 0;
-  let prochain = pas;
-  for (let i = 1; i < trace.length; i++) {
-    cumul += distance(trace[i - 1], trace[i]);
-    if (cumul >= prochain) {
-      res.push(trace[i]);
-      prochain += pas;
-    }
-  }
-  return res;
+/** Durée estimée d'un versant à cadence constante, d'après le modèle de vitesse de la séance. */
+export function dureeVersant(v: Pick<VersantBiblio, 'longueur_m' | 'pente_moyenne'>, sens: 'montee' | 'descente', r: Reglages): number {
+  const vit = vitesse(CADENCE_ESTIMATION, sens === 'montee' ? v.pente_moyenne : -v.pente_moyenne, r);
+  return vit > 0 ? v.longueur_m / vit : 0;
 }
 
-/** Une trace qui passe par le col lui-même (on monterait deux fois). */
-export function passeParLeCol(trace: LatLng[], sommet: LatLng, marge = 400): boolean {
-  return trace.some((p) => distance(p, sommet) < marge);
-}
-
-const minCouverture = (vs: VersantBiblio[]) =>
-  vs.some((v) => v.couverture === null) ? null : Math.min(...vs.map((v) => v.couverture as number));
-
-/** La montée seule, du pied au sommet (spec 0.6, Q11). */
-export function itineraireMontee(nomCol: string, sommet: LatLng, versant: VersantBiblio, nomVersant: string): Itineraire {
-  const montee = decoderPolyligne(versant.trace);
-  return {
-    type: 'montee',
-    titre: `${nomCol} par ${nomVersant}`,
-    passages: [versant.pied, ...pointsDePassage(montee), sommet],
-    trace: montee,
-    distance_m: versant.longueur_m,
-    denivele_m: versant.denivele_m,
-    pente_max: versant.pente_max,
-    couverture: versant.couverture,
-    couleur: COULEUR_TYPE.montee
-  };
-}
-
-/**
- * La sortie retenue depuis un départ (spec 0.6, § 3.4) : approche et retour calculés par la route,
- * montée et descente reprises de la bibliothèque. La distance finale est celle de la trace complète.
- */
-export async function itineraireDepuis(
+export function sortieDeVersants(
   nomCol: string,
-  sommet: LatLng,
   versants: VersantBiblio[],
-  depart: Depart,
-  choix: ChoixSortie,
-  calcul: typeof calculerTrace = calculerTrace
-): Promise<Itineraire> {
-  const V: LatLng = { lat: depart.lat, lng: depart.lng };
-  const vm = versants[choix.montee];
-  const vd = versants[choix.descente];
-  const montee = decoderPolyligne(vm.trace);
-  const descente = decoderPolyligne(vd.trace).reverse();
-  const approche = depart.pied === choix.montee ? [] : await calcul([V, vm.pied], 'velo');
-  const allerRetour = choix.montee === choix.descente;
-  const retour =
-    depart.pied === choix.descente ? [] : allerRetour ? [...approche].reverse() : await calcul([vd.pied, V], 'velo');
-  const viaM = pointsDePassage(montee);
-  const viaD = pointsDePassage(descente);
-  const passages: LatLng[] = [
-    ...(approche.length ? [V] : []),
-    vm.pied,
-    ...viaM,
-    sommet,
-    ...viaD,
-    vd.pied,
-    ...(retour.length ? [V] : [])
-  ];
-  const trace = [...approche, ...montee, ...descente, ...retour];
+  noms: string[],
+  montee: number,
+  descente: number | null,
+  r: Reglages | null = null
+): Sortie {
+  const vm = versants[montee];
+  const vd = descente === null ? null : versants[descente];
+  const sous_titre = vd ? `montée par ${noms[montee]}, descente par ${noms[descente!]}` : `montée par ${noms[montee]}`;
+  const trace = [...decoderPolyligne(vm.trace), ...(vd ? decoderPolyligne(vd.trace).reverse() : [])];
   return {
-    type: allerRetour ? 'aller-retour' : 'traversee',
-    titre: `${nomCol} : ${choix.titre.charAt(0).toLowerCase()}${choix.titre.slice(1)}, depuis ${depart.nom}`,
-    passages,
+    montee,
+    descente,
+    titre: `${nomCol} : ${sous_titre}`,
+    sous_titre,
     trace,
-    distance_m: Math.round(longueur(trace)),
-    denivele_m: choix.denivele_m,
-    pente_max: Math.max(vm.pente_max, vd.pente_max),
-    couverture: minCouverture(allerRetour ? [vm] : [vm, vd]),
-    couleur: allerRetour ? COULEUR_TYPE['aller-retour'] : COULEUR_TYPE.traversee
+    distance_m: vm.longueur_m + (vd?.longueur_m ?? 0),
+    denivele_m: vm.denivele_m,
+    duree_s: r ? dureeVersant(vm, 'montee', r) + (vd ? dureeVersant(vd, 'descente', r) : 0) : null
   };
+}
+
+/** « 1 h 05 », « 45 min ». */
+export function dureeTexte(s: number): string {
+  const min = Math.round(s / 60);
+  if (min < 60) return `${min} min`;
+  return `${Math.floor(min / 60)} h ${String(min % 60).padStart(2, '0')}`;
 }

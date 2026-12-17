@@ -4,7 +4,8 @@
 import { distance, lisser, type LatLng } from './geo';
 import type { DepartCompact } from './departs';
 
-export const VERSION_BIBLIOTHEQUE = 2;
+export const VERSION_BIBLIOTHEQUE = 3; // 0.7 : tuiles allégées (tracés simplifiés, sans départs), tracés complets à part
+export const TOLERANCE_TRACE_CARTE_M = 15;
 export const LONGUEUR_MIN_M = 3000;
 export const DENIVELE_MIN_BIBLIO_M = 150;
 export const COUVERTURE_MIN = 0.95;
@@ -47,7 +48,10 @@ export interface VersantBiblio {
   couverture: number | null; // part couverte par Street View (null : pas contrôlée)
 }
 
-/** Un col dans une tuile : ses versants et ses départs préchargés (spec 0.6, § 2.1). */
+/**
+ * Un col dans une tuile : ses versants (spec 0.6, § 2.1). Depuis la 0.7, le tracé d'un versant y est
+ * simplifié pour la carte ; le tracé complet est dans versants/<id>.json, et les départs ne sont plus livrés.
+ */
 export interface EntreeTuile {
   v: VersantBiblio[];
   d?: DepartCompact[];
@@ -144,6 +148,48 @@ export function decoderPolyligne(s: string): LatLng[] {
     res.push({ lat: lat / 1e5, lng: lng / 1e5 });
   }
   return res;
+}
+
+/**
+ * Tracé simplifié pour la carte (Douglas-Peucker) : on garde les points qui s'écartent de plus de
+ * `tolerance_m` de la ligne simplifiée (spec 0.7, § 5.1). Le premier et le dernier point restent.
+ */
+export function simplifierTrace(points: LatLng[], tolerance_m = TOLERANCE_TRACE_CARTE_M): LatLng[] {
+  if (points.length <= 2) return points.slice();
+  const lat0 = (points[0].lat * Math.PI) / 180;
+  const kx = 111320 * Math.cos(lat0);
+  const ky = 110540;
+  const xy = points.map((p) => [p.lng * kx, p.lat * ky]);
+  const garde = new Uint8Array(points.length);
+  garde[0] = garde[points.length - 1] = 1;
+  const pile: [number, number][] = [[0, points.length - 1]];
+  while (pile.length) {
+    const [a, b] = pile.pop()!;
+    const [ax, ay] = xy[a];
+    const [bx, by] = xy[b];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const l2 = dx * dx + dy * dy;
+    let max = -1;
+    let k = -1;
+    for (let i = a + 1; i < b; i++) {
+      const [px, py] = xy[i];
+      let t = l2 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      const ex = ax + t * dx - px;
+      const ey = ay + t * dy - py;
+      const d = ex * ex + ey * ey;
+      if (d > max) {
+        max = d;
+        k = i;
+      }
+    }
+    if (k >= 0 && max > tolerance_m * tolerance_m) {
+      garde[k] = 1;
+      pile.push([a, k], [k, b]);
+    }
+  }
+  return points.filter((_, i) => garde[i]);
 }
 
 // --- Analyse d'une montée ------------------------------------------------------

@@ -171,14 +171,15 @@ export async function trouverPanoramas(
   cle: string,
   progres?: Progression,
   etape = 'Photos Street View',
-  parallele = 8
+  parallele = 8,
+  signal?: AbortSignal
 ): Promise<(string | null)[]> {
   const resultats: (string | null)[] = new Array(points.length).fill(null);
   let suivant = 0;
   let faits = 0;
   let erreurCle: Error | null = null;
   async function ouvrier() {
-    while (suivant < points.length && !erreurCle) {
+    while (suivant < points.length && !erreurCle && !signal?.aborted) {
       const i = suivant++;
       const p = points[i];
       const url =
@@ -196,6 +197,7 @@ export async function trouverPanoramas(
     }
   }
   await Promise.all(Array.from({ length: parallele }, ouvrier));
+  if (signal?.aborted) throw new DOMException('Préparation annulée', 'AbortError');
   if (erreurCle) throw erreurCle;
   return resultats;
 }
@@ -344,4 +346,66 @@ export async function preparerParcours(entree: Demande, cle: string, progres?: P
     entree.profilsConnus ?? []
   );
   return construireParcours(demande, choix.echantillons, altitudes, choix.panos, avertissements);
+}
+
+// --- Génération depuis les versants de la bibliothèque (spec 0.7, § 3) -------
+
+/** Un versant parcouru : tracé complet du pied au sommet, profil (altitudes régulières du pied au sommet). */
+export interface TronconVersant {
+  trace: LatLng[];
+  profil: number[];
+  sens: 'montee' | 'descente';
+}
+
+/** Altitude sur un profil régulier, à la fraction f (0 au pied, 1 au sommet). */
+export function altitudeSurFraction(profil: number[], f: number): number {
+  if (!profil.length) return 0;
+  if (profil.length === 1) return profil[0];
+  const x = Math.max(0, Math.min(1, f)) * (profil.length - 1);
+  const i = Math.min(profil.length - 2, Math.floor(x));
+  return profil[i] + (profil[i + 1] - profil[i]) * (x - i);
+}
+
+/**
+ * Échantillons tous les 10 m et altitudes d'un parcours fait de versants : la montée (pied → sommet),
+ * puis éventuellement la descente d'un autre versant (sommet → pied). Aucun appel réseau.
+ */
+export function echantillonsDeVersants(troncons: TronconVersant[]): { echantillons: { d: number; p: LatLng }[]; altitudes: number[] } {
+  const echantillons: { d: number; p: LatLng }[] = [];
+  const altitudes: number[] = [];
+  let decalage = 0;
+  for (const t of troncons) {
+    const trace = t.sens === 'montee' ? t.trace : [...t.trace].reverse();
+    const ech = reechantillonner(trace, PAS_M);
+    const long = ech[ech.length - 1]?.d ?? 0;
+    ech.forEach((e, k) => {
+      if (k === 0 && echantillons.length) return; // le sommet n'est compté qu'une fois
+      const f = long > 0 ? e.d / long : 0;
+      echantillons.push({ d: decalage + e.d, p: e.p });
+      altitudes.push(altitudeSurFraction(t.profil, t.sens === 'montee' ? f : 1 - f));
+    });
+    decalage += long;
+  }
+  return { echantillons, altitudes };
+}
+
+/** Prépare un parcours de versants : seules les photos Street View demandent le réseau (spec 0.7, § 3.1 et 3.2). */
+export async function preparerDepuisVersants(
+  demande: Pick<Demande, 'id' | 'nom' | 'sous_titre'>,
+  troncons: TronconVersant[],
+  cle: string,
+  progres?: Progression,
+  signal?: AbortSignal
+): Promise<Parcours> {
+  const { echantillons, altitudes } = echantillonsDeVersants(troncons);
+  const panos = await trouverPanoramas(
+    echantillons.map((e) => e.p),
+    cle,
+    progres,
+    'Photos Street View',
+    8,
+    signal
+  );
+  const passages = [troncons[0].trace[0], ...troncons.slice(1).map((t) => t.trace[0])].map((p) => ({ lat: p.lat, lng: p.lng }));
+  return construireParcours({ ...demande, type: 'col', passages }, echantillons, altitudes, panos);
 }

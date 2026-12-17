@@ -13,7 +13,7 @@
   import type { Parcours } from './lib/parcours';
   import type { ColBiblio } from './lib/bibliotheque';
   import { app } from './etat.svelte';
-  import { demanderStockagePersistant } from './lib/stockage';
+  import { demanderStockagePersistant, importerParcoursLivres } from './lib/stockage';
 
   type Ecran =
     | 'accueil'
@@ -31,9 +31,13 @@
   let annonceAccueil = $state<string | null>(null);
   let colAOuvrir = $state<ColBiblio | null>(null);
   let retourFiche = $state<Ecran>('parcours');
+  let cleAccueil = $state(0); // parcours livrés copiés au premier lancement : la carte se recharge (spec 0.7, § 6)
 
   onMount(() => {
     demanderStockagePersistant();
+    importerParcoursLivres().then((n) => {
+      if (n > 0) cleAccueil++;
+    });
     if (!app.reglages.simulation) app.retrouverCapteur();
   });
 
@@ -81,12 +85,14 @@
 {:else if ecran === 'balade'}
   <Balade onRetour={accueil} />
 {:else}
-  <Accueil
-    annonce={annonceAccueil}
-    onAnnonceVue={() => (annonceAccueil = null)}
-    onDemarrer={demarrer}
-    onAller={(d) => (ecran = d === 'sorties' ? 'sorties' : d)}
-    {colAOuvrir}
-    onColOuvert={() => (colAOuvrir = null)}
-  />
+  {#key cleAccueil}
+    <Accueil
+      annonce={annonceAccueil}
+      onAnnonceVue={() => (annonceAccueil = null)}
+      onDemarrer={demarrer}
+      onAller={(d) => (ecran = d === 'sorties' ? 'sorties' : d)}
+      {colAOuvrir}
+      onColOuvert={() => (colAOuvrir = null)}
+    />
+  {/key}
 {/if}

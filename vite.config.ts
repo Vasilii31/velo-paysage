@@ -25,7 +25,7 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,json}'],
         // La bibliothèque de cols est chargée à la demande, puis gardée pour le hors-ligne (spec 0.4, § 2).
-        globIgnores: ['bibliotheque/**'],
+        globIgnores: ['bibliotheque/**', 'parcours/**'], // parcours livrés : copiés sur l'appareil au premier lancement (spec 0.7, § 6)
         runtimeCaching: [
           {
             urlPattern: ({ url }) => url.pathname.startsWith('/bibliotheque/'),

@@ -1,0 +1,42 @@
+# Parcours livrés avec l'app (spec 0.7, § 6), lancés à la main depuis l'onglet Actions.
+# La liste est dans outils/parcours/liste.json ; un parcours déjà livré n'est pas refait.
+name: Parcours livrés
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: parcours
+  cancel-in-progress: false
+
+jobs:
+  generer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Génération
+        env:
+          GOOGLE_MAPS_KEY: ${{ secrets.GOOGLE_MAPS_KEY }}
+        run: npx tsx outils/parcours/livrer.ts
+      - name: Enregistrement
+        run: |
+          git config user.name "parcours-velo"
+          git config user.email "actions@users.noreply.github.com"
+          git add public/parcours
+          git diff --cached --quiet && exit 0
+          git commit -m "Parcours livrés"
+          for i in 1 2 3; do
+            git fetch origin main && git rebase -X theirs origin/main && git push origin HEAD:main && exit 0
+            git rebase --abort 2>/dev/null || true
+            sleep 10
+          done
+          exit 1

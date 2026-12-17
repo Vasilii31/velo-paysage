@@ -48,7 +48,6 @@
   const nettete = new Nettete();
   let arreterObservation = () => {};
   let visible = $state(0);
-  let echelles = $state(Array.from({ length: nbEmplacements }, () => 1));
   let enFondu = $state(false);
   let ancien = -1; // emplacement qui s'efface pendant le fondu
   let montrees = $state(0); // indicateur de simulation (spec 0.5, R6) : photos montrées en roulant
@@ -106,6 +105,26 @@
   function cocherCourse(ev: Event) {
     courseCochee = (ev.currentTarget as HTMLInputElement).checked;
     localStorage.setItem(CLE_COURSE, courseCochee ? 'oui' : 'non');
+  }
+
+  // --- Téléphone (spec 0.7, § 4) : mode compact, éléments repliables, outils de test dans un menu
+  const CLE_REPLIS = 'velo.replis.v1';
+  let hauteurEcran = $state(window.innerHeight);
+  let compact = $derived(hauteurEcran < 500);
+  let replis = $state<{ valeurs: boolean; profil: boolean }>(lireReplis());
+  let outilsOuverts = $state(false);
+  function lireReplis(): { valeurs: boolean; profil: boolean } {
+    try {
+      const r = JSON.parse(localStorage.getItem(CLE_REPLIS) ?? 'null');
+      if (r && typeof r === 'object') return { valeurs: !!r.valeurs, profil: !!r.profil };
+    } catch {
+      /* rien */
+    }
+    return { valeurs: false, profil: false };
+  }
+  function replier(quoi: 'valeurs' | 'profil', etat: boolean) {
+    replis = { ...replis, [quoi]: etat };
+    localStorage.setItem(CLE_REPLIS, JSON.stringify(replis));
   }
 
   // --- Mini-carte (spec 0.2, Q4)
@@ -195,9 +214,24 @@
       basculer(plan.afficher);
     }
     for (const c of plan.charger) charger(c.emplacement, c.rang);
+  }
 
-    // Zoom avant continu ; pendant le fondu, l'ancienne photo continue de zoomer, la nouvelle part de 1.
-    echelles = emp.map((e, k) => (k === visible || k === ancien ? zoomDe(occ, e.rang, d, zoomMax) : 1));
+  // Zoom avant continu, animé à chaque image de l'écran (spec 0.7, § 4.6) : entre deux calculs de la
+  // séance (toutes les 100 ms), la distance est prolongée d'après la vitesse, sans transition CSS.
+  // Pendant le fondu, l'ancienne photo continue de zoomer, la nouvelle part de 1.
+  let image = 0;
+  let dernierTic = 0;
+  const echellesAffichees = new Array<number>(nbEmplacements).fill(-1);
+  function animerZoom() {
+    image = requestAnimationFrame(animerZoom);
+    const maintenant = performance.now();
+    const dAffiche = termine ? d : Math.min(total, d + v * Math.min(0.25, (maintenant - dernierTic) / 1000));
+    emp.forEach((e, k) => {
+      const ech = zoomMax && (k === visible || k === ancien) ? zoomDe(occ, e.rang, dAffiche, zoomMax) : 1;
+      if (!e.div || Math.abs(ech - echellesAffichees[k]) < 0.0005) return;
+      echellesAffichees[k] = ech;
+      e.div.style.transform = `scale(${ech.toFixed(4)})`;
+    });
   }
 
   function majCarte(force = false) {
@@ -255,6 +289,7 @@
     const maintenant = performance.now();
     const dt = Math.min(0.5, (maintenant - precedentMs) / 1000);
     precedentMs = maintenant;
+    dernierTic = maintenant;
     const t = (maintenant - debutMs) / 1000;
 
     if (simulee) simulee.valeur = cadenceSimulee;
@@ -360,11 +395,13 @@
     }
     precedentMs = debutMs = performance.now();
     minuterie = setInterval(tic, 100);
+    image = requestAnimationFrame(animerZoom);
     window.addEventListener('keydown', clavier);
   });
 
   onDestroy(() => {
     if (minuterie) clearInterval(minuterie);
+    cancelAnimationFrame(image);
     arreterObservation();
     window.removeEventListener('keydown', clavier);
     libererEcran();
@@ -471,13 +508,14 @@
   </svg>
 {/snippet}
 
-<div class="seance">
+<svelte:window onresize={() => (hauteurEcran = window.innerHeight)} />
+
+<div class="seance" class:compact>
   {#each emp as _, k (k)}
     <div
       class="panorama"
       class:visible={visible === k}
-      style:transform="scale({echelles[k]})"
-      style:transition="opacity {fondu}s ease, transform 0.1s linear"
+      style:transition="opacity {fondu}s ease"
       bind:this={emp[k].div}
     ></div>
   {/each}
@@ -493,6 +531,23 @@
   >
     Quitter <small>(rester appuyé)</small>
   </button>
+  {#if simulee}
+    <button class="outils" aria-label="Outils de test" aria-expanded={outilsOuverts} onclick={() => (outilsOuverts = !outilsOuverts)}>⋯</button>
+    {#if outilsOuverts}
+      <div class="menu-outils">
+        <label class="simulation">
+          Cadence simulée : {cadenceSimulee}
+          <input type="range" min="0" max="100" step="5" bind:value={cadenceSimulee} />
+        </label>
+        <div class="sauts">
+          <button class="saut" onclick={() => allerA(d - 1000)}>−1 km</button>
+          <button class="saut" onclick={() => allerA(d + 1000)}>+1 km</button>
+          <button class="saut" onclick={() => (outilsOuverts = false)}>Fermer</button>
+        </div>
+        <div class="indicateur">Photos montrées : {montrees} · manquées : {manquees}</div>
+      </div>
+    {/if}
+  {/if}
 
   <div class="niveau" style:background={couleur(niveau)}>
     <span class="etiquette">Niveau</span>
@@ -551,16 +606,29 @@
     <button class="ouvrir-carte" onclick={basculerMiniCarte}>Carte</button>
   {/if}
 
-  <div class="bandeau">
-    <div class="valeurs">
-      <div><span>{km(total - d)}</span><small>km restants</small></div>
-      <div><span>{Math.round(v * 3.6)}</span><small>km/h</small></div>
-      <div><span>{Math.round(cadence)}</span><small>tours/min</small></div>
-      <div><span>{pente > 0 ? '+' : ''}{pente.toFixed(0)} %</span><small>pente</small></div>
-    </div>
+  <div class="bandeau" class:replie={replis.valeurs && replis.profil}>
+    {#if replis.valeurs || replis.profil}
+      <div class="pastilles">
+        {#if replis.valeurs}
+          <button class="pastille-repli" onclick={() => replier('valeurs', false)}>{km(total - d)} km · {pente > 0 ? '+' : ''}{pente.toFixed(0)} %</button>
+        {/if}
+        {#if replis.profil}
+          <button class="pastille-repli" onclick={() => replier('profil', false)}>Profil</button>
+        {/if}
+      </div>
+    {/if}
+    {#if !replis.valeurs}
+      <button class="valeurs" aria-label="Replier les valeurs" onclick={() => replier('valeurs', true)}>
+        <span class="valeur"><span>{km(total - d)}</span><small>km restants</small></span>
+        {#if !compact}<span class="valeur"><span>{Math.round(v * 3.6)}</span><small>km/h</small></span>{/if}
+        <span class="valeur"><span>{Math.round(cadence)}</span><small>tours/min</small></span>
+        <span class="valeur"><span>{pente > 0 ? '+' : ''}{pente.toFixed(0)} %</span><small>pente</small></span>
+      </button>
+    {/if}
+    {#if !replis.profil}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="cadre-profil">
-    <svg class="profil" class:cliquable={!!simulee} viewBox="0 0 {L} {H}" preserveAspectRatio="none" aria-label="Profil du parcours" onclick={toucherProfil}>
+    <svg class="profil" class:cliquable={!!simulee} viewBox="0 0 {L} {H}" preserveAspectRatio="none" aria-label="Profil du parcours" onclick={(ev) => (simulee ? toucherProfil(ev) : replier('profil', true))}>
       {#each trous as tr (tr.de)}
         <rect x={xProfil(tr.de)} width={xProfil(tr.a - tr.de)} y="0" height={H} fill="rgba(160,170,180,0.18)" />
       {/each}
@@ -572,15 +640,8 @@
       <span class="cycliste fantome" style:left="{(dFantome / total) * 100}%" style:top="{(yProfil(pts[indexA(pts, dFantome)].alt) / H) * 100}%">{@render velo()}</span>
     {/if}
     <span class="cycliste" style:left="{(d / total) * 100}%" style:top="{(yProfil(pts[indexA(pts, d)].alt) / H) * 100}%">{@render velo()}</span>
+    {#if simulee}<button class="replier-profil" aria-label="Replier le profil" onclick={() => replier('profil', true)}>▾</button>{/if}
     </div>
-    {#if simulee}
-      <label class="simulation">
-        Cadence simulée : {cadenceSimulee}
-        <input type="range" min="0" max="100" step="5" bind:value={cadenceSimulee} />
-        <button class="saut" onclick={() => allerA(d - 1000)}>−1 km</button>
-        <button class="saut" onclick={() => allerA(d + 1000)}>+1 km</button>
-      </label>
-      <div class="indicateur">Photos montrées : {montrees} · manquées : {manquees}</div>
     {/if}
   </div>
 </div>
@@ -618,7 +679,7 @@
   .bravo h2 { margin: 0 0 8px; font-size: 7vh; }
   .bravo p { margin: 0 0 16px; font-size: 4vh; }
   .mini {
-    position: absolute; right: 16px; bottom: calc(9vh + max(32px, 5vh) + max(15px, 2.2vh) + 64px); z-index: 2;
+    position: absolute; right: 16px; bottom: calc(9vh + max(32px, 5vh) + max(15px, 2.2vh) + 64px); z-index: 4;
     width: 25vh; height: 25vh; border-radius: 16px; overflow: hidden; border: 2px solid rgba(255, 255, 255, 0.6);
     box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5); transition: all 0.5s ease;
   }
@@ -631,7 +692,8 @@
     background: rgba(0, 0, 0, 0.7); padding: 10px 14px; font-size: 3vh; font-weight: 700; text-align: center;
   }
   .ouvrir-carte {
-    position: absolute; right: 16px; bottom: calc(9vh + max(32px, 5vh) + max(15px, 2.2vh) + 64px); z-index: 2;
+    /* au-dessus du bandeau du bas, sinon le toucher tombe sur le bandeau (spec 0.7, § 4.5) */
+    position: absolute; right: 16px; bottom: calc(9vh + max(32px, 5vh) + max(15px, 2.2vh) + 64px); z-index: 4;
     background: rgba(0, 0, 0, 0.6); border-radius: 12px; padding: 10px 16px; font-size: 18px;
   }
   .bandeau {
@@ -639,11 +701,47 @@
     background: linear-gradient(transparent, rgba(0, 0, 0, 0.75) 30%);
     padding: 28px 24px 12px;
   }
-  .valeurs { display: flex; gap: 4vw; }
-  .valeurs div { display: flex; flex-direction: column; }
-  .valeurs span { font-size: max(32px, 5vh); font-weight: 700; }
-  .valeurs small { font-size: max(15px, 2.2vh); color: var(--doux); }
+  .valeurs { display: flex; gap: 4vw; background: none; padding: 0; text-align: left; color: inherit; }
+  .valeur { display: flex; flex-direction: column; }
+  .valeur span { font-size: max(32px, 5vh); font-weight: 700; }
+  .valeur small { font-size: max(15px, 2.2vh); color: var(--doux); }
+  .pastilles { display: flex; gap: 8px; margin-bottom: 6px; }
+  .pastille-repli { background: rgba(0, 0, 0, 0.6); border-radius: 16px; padding: 6px 12px; font-size: 15px; font-weight: 700; }
+  .bandeau.replie { background: none; padding-top: 0; }
+  .replier-profil { position: absolute; right: 0; top: -6px; z-index: 3; background: rgba(0, 0, 0, 0.5); border-radius: 8px; padding: 0 10px; font-size: 18px; }
+  .outils {
+    position: absolute; top: 16px; left: 200px; z-index: 3;
+    background: rgba(0, 0, 0, 0.55); border-radius: 12px; padding: 10px 16px; font-size: 18px; font-weight: 800;
+  }
+  .menu-outils {
+    position: absolute; top: 70px; left: 16px; z-index: 5; width: min(440px, 80vw);
+    background: rgba(16, 22, 28, 0.92); border-radius: 14px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .sauts { display: flex; gap: 8px; }
   .profil { width: 100%; height: 9vh; margin-top: 6px; display: block; }
+  /* Mode compact : téléphone à l'horizontale, moins de 500 px de haut (spec 0.7, § 4.1 et 4.2) */
+  .compact .niveau { top: 8px; right: 8px; min-width: 0; padding: 2px 12px 4px; border-radius: 14px; }
+  .compact .etiquette { font-size: 11px; }
+  .compact .chiffre { font-size: 40px; }
+  .compact .quitter { top: 8px; left: 8px; padding: 6px 10px; font-size: 14px; }
+  .compact .quitter small { display: none; }
+  .compact .outils { top: 8px; left: 90px; padding: 6px 12px; font-size: 14px; }
+  .compact .menu-outils { top: 48px; left: 8px; }
+  .compact .annonce { top: 72px; right: 8px; font-size: 16px; padding: 6px 12px; }
+  .compact .repere, .compact .rebours, .compact .course { font-size: 18px; padding: 6px 14px; }
+  .compact .repere { top: 48px; }
+  .compact .course { top: 48px; left: 8px; }
+  .compact .message { font-size: 20px; padding: 12px 18px; }
+  .compact .bandeau { padding: 6px 12px 6px; background: linear-gradient(transparent, rgba(0, 0, 0, 0.7) 40%); }
+  .compact .valeurs { gap: 22px; align-items: baseline; }
+  .compact .valeur { flex-direction: row; align-items: baseline; gap: 5px; }
+  .compact .valeur span { font-size: 20px; }
+  .compact .valeur small { font-size: 12px; }
+  .compact .profil { height: 26px; margin-top: 2px; }
+  .compact .cycliste { width: 22px; height: 22px; }
+  .compact .mini { width: 110px; height: 110px; bottom: 72px; right: 8px; }
+  .compact .mini.grande { width: 60vw; height: 60vh; bottom: 50%; right: 50%; }
+  .compact .ouvrir-carte { bottom: 72px; right: 8px; padding: 6px 12px; font-size: 14px; }
   .simulation { display: flex; gap: 12px; align-items: center; font-size: 16px; color: var(--doux); }
   .simulation input { flex: 1; }
   .saut { background: rgba(255, 255, 255, 0.15); border-radius: 10px; padding: 8px 14px; font-size: 16px; }
