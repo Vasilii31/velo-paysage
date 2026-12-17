@@ -29,6 +29,7 @@ import { photoAcceptable, type MetaPano } from '../../src/lib/preparation';
 import {
   analyserMontee,
   versantSansFondDeVallee,
+  versantPassePlusHaut,
   COUVERTURE_MIN,
   decoderPolyligne,
   encoderPolyligne,
@@ -51,6 +52,7 @@ export interface ColTraite {
   departs?: DepartCompact[]; // spec 0.6, § 2.1
   ecartes?: Ecarte[]; // versants écartés et pourquoi (construction seulement)
   v6?: number | boolean; // version des règles de la 0.6 appliquées (VERSION_COL)
+  r7?: number; // version de la retouche 0.7 appliquée (VERSION_RETOUCHE)
 }
 export interface DonneesPays {
   pays: string;
@@ -401,6 +403,68 @@ export async function versantsDuCol(
   return { versants: versants.sort((a, b) => b.denivele_m - a.denivele_m), ecartes };
 }
 
+// --- Retouche 0.7 (Retours 0.7, R2) : sans nouvel itinéraire
+
+/** Version de la retouche des versants (1 : pied réel, versants plus hauts que le col, doublons, homonymes ; 17/12). */
+export const VERSION_RETOUCHE = 1;
+
+const DIRECTIONS = ['le nord', 'le nord-est', "l'est", 'le sud-est', 'le sud', 'le sud-ouest', "l'ouest", 'le nord-ouest'];
+
+/**
+ * Noms distincts : chaque versant prend le nom de sa localité (nomVersant). Quand deux versants ont le même nom,
+ * celui dont le pied est le plus près de cette localité le garde ; les autres deviennent « X par Y », Y étant
+ * le lieu (même un hameau) le plus important sur leur montée, à défaut « X par le nord »…
+ */
+export function nommerVersants(col: LatLng, versants: { v: VersantBiblio; trace: LatLng[] }[], lieux: LieuB[]): void {
+  for (const t of versants) {
+    const nom = nomVersant(t.trace, lieux);
+    const proche = plusProche(t.trace[0], lieux);
+    t.v.depart = nom ?? (proche && distance(proche, t.trace[0]) < 3000 ? proche.nom : t.v.depart);
+  }
+  const parNom = new Map<string, { v: VersantBiblio; trace: LatLng[] }[]>();
+  for (const t of versants) parNom.set(t.v.depart, [...(parNom.get(t.v.depart) ?? []), t]);
+  const pris = new Set(versants.map((t) => t.v.depart));
+  for (const [nom, groupe] of parNom) {
+    if (groupe.length < 2) continue;
+    const lieu = lieux.find((l) => l.nom === nom && distance(l, groupe[0].trace[0]) < 50_000);
+    const dLieu = (t: { trace: LatLng[] }) => (lieu ? distance(lieu, t.trace[0]) : 0);
+    const tries = [...groupe].sort((a, b) => dLieu(a) - dLieu(b));
+    for (const t of tries.slice(1)) {
+      let via: LieuB | null = null;
+      for (const l of lieux) {
+        if (l.rang < 1 || l.nom === nom || pris.has(l.nom)) continue;
+        if (distance(l, col) < 300 || distanceTrace(l, t.trace) > 500) continue;
+        if (!via || l.rang > via.rang || (l.rang === via.rang && distance(l, t.trace[0]) < distance(via, t.trace[0]))) via = l;
+      }
+      if (via) pris.add(via.nom);
+      t.v.depart = `${nom} par ${via ? via.nom : DIRECTIONS[Math.round(cap(col, t.trace[0]) / 45) % 8]}`;
+    }
+  }
+}
+
+/** Applique les règles 0.7 aux versants déjà calculés d'un col : aucun appel réseau. */
+export function retoucherCol(c: ColTraite, lieux: LieuB[]): void {
+  const gardes: { v: VersantBiblio; trace: LatLng[] }[] = [];
+  const ecartes = c.ecartes ?? [];
+  for (const brut of [...c.versants].sort((a, b) => b.denivele_m - a.denivele_m)) {
+    const v = versantSansFondDeVallee(brut, c.alt);
+    if (versantPassePlusHaut(v)) {
+      ecartes.push({ depart: v.depart, raison: 'passe plus haut que le col' });
+      continue;
+    }
+    const trace = decoderPolyligne(v.trace);
+    if (gardes.some((g) => memeVersant(g.trace, trace))) {
+      ecartes.push({ depart: v.depart, raison: 'doublon' });
+      continue;
+    }
+    gardes.push({ v, trace });
+  }
+  nommerVersants(c, gardes, lieux);
+  c.versants = gardes.map((g) => g.v);
+  c.ecartes = ecartes;
+  c.r7 = VERSION_RETOUCHE;
+}
+
 // --- Départs préchargés autour d'un col (spec 0.6, § 2.1)
 
 /** Version des règles de traitement d'un col (2 : pied au début de la pente, 15/12). */
@@ -580,7 +644,7 @@ async function lieuxGeofabrik(pays: string): Promise<NoeudOsm[] | null> {
   }
 }
 
-const enLieu = (n: NoeudOsm): LieuB => ({
+export const enLieu = (n: NoeudOsm): LieuB => ({
   nom: n.tags!.name,
   detail: n.tags!.place ?? '',
   lat: n.lat,
@@ -634,11 +698,13 @@ async function traiterCol(
   if (departs === null) throw new Error('matrice de distances indisponible');
   c.departs = departs;
   c.v6 = VERSION_COL;
+  retoucherCol(c, lieux);
 }
 
 async function construirePays(pays: string, relief: Relief, cle: string | undefined, finAu: number): Promise<boolean> {
   const donnees = lireDonnees(pays);
-  const aMettreANiveau = () => Object.values(donnees.cols).filter((c) => c.v6 !== VERSION_COL).length;
+  const aMettreANiveau = () =>
+    Object.values(donnees.cols).filter((c) => c.v6 !== VERSION_COL || c.r7 !== VERSION_RETOUCHE).length;
   if (donnees.termine && !aMettreANiveau()) {
     console.log(`${pays} : déjà terminé`);
     return cle ? completerCouverture(donnees, cle, finAu) : true;
@@ -738,6 +804,14 @@ async function construirePays(pays: string, relief: Relief, cle: string | undefi
     }
     point('cols mis à niveau');
   }
+  // Retouche 0.7 des cols déjà à niveau : rapide, sans itinéraire.
+  let retouches = 0;
+  for (const c of Object.values(donnees.cols)) {
+    if (c.v6 !== VERSION_COL || c.r7 === VERSION_RETOUCHE) continue;
+    retoucherCol(c, lieux);
+    retouches++;
+  }
+  if (retouches) console.log(`${pays} : ${retouches} cols retouchés (règles 0.7)`);
   ecrireDonnees(donnees);
   rapportEcartes(donnees);
   console.log(`${pays} : terminé`);

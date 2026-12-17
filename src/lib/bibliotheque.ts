@@ -260,9 +260,71 @@ export function debutDeLaPente(alt: number[], pas: number, fenetre_m = 2000): nu
 }
 
 /** Versant raccourci à son début de pente (profil tous les 200 m, trace tous les 50 m environ). */
+/**
+ * Vrai pied (0.8, défaut 1) : le premier point d'où la route monte franchement, c'est-à-dire au moins
+ * 4 % de moyenne sur les 3 km suivants et 3 % sur le kilomètre suivant. Tout ce qui précède est
+ * l'approche par la vallée. Un replat plus haut (lac, plateau) ne coupe pas la montée.
+ */
+export const PENTE_PIED_3KM = 0.04;
+export const PENTE_PIED_1KM = 0.03;
+export function piedReel(alt: number[], pas: number): number {
+  const n1 = Math.max(1, Math.round(1000 / pas));
+  const n3 = Math.max(1, Math.round(3000 / pas));
+  for (let i = 0; i + n3 < alt.length; i++) {
+    if ((alt[i + n3] - alt[i]) / (n3 * pas) >= PENTE_PIED_3KM && (alt[i + n1] - alt[i]) / (n1 * pas) >= PENTE_PIED_1KM) return i;
+  }
+  return debutDeLaPente(alt, pas);
+}
+
+/** Approche douce : le plus long début de versant qui monte en moyenne de moins de 2,5 %
+ *  et ne contient aucun kilomètre à 5 % ou plus (vallée qu'on peut retirer sans perdre de vraie montée). */
+export const PENTE_APPROCHE_MAX = 0.025;
+export const PENTE_KM_INTERDIT = 0.05;
+export function finApprocheDouce(alt: number[], pas: number): number {
+  const n1 = Math.max(1, Math.round(1000 / pas));
+  let fin = 0;
+  for (let i = 1; i < alt.length; i++) {
+    if (i >= n1 && (alt[i] - alt[i - n1]) / (n1 * pas) >= PENTE_KM_INTERDIT) break;
+    if ((alt[i] - alt[0]) / (i * pas) < PENTE_APPROCHE_MAX) fin = i;
+  }
+  return fin;
+}
+
+/** Détour par une bosse : en remontant depuis le sommet, chaque creux après lequel la route
+ *  remontait d'au moins 40 m est un pied possible. On coupe au creux le plus haut dont la partie
+ *  d'avant ne monte, en net, que de moins de 2,5 % (un détour, pas une vraie montée comme le Télégraphe). */
+export const REMONTEE_CREUX_M = 40;
+export function dernierCreuxInutile(alt: number[], pas: number): number {
+  let iMin = alt.length - 1;
+  for (let i = alt.length - 2; i >= 0; i--) {
+    if (alt[i] < alt[iMin]) iMin = i;
+    else if (alt[i] - alt[iMin] >= REMONTEE_CREUX_M) {
+      if (iMin > 0 && (alt[iMin] - alt[0]) / (iMin * pas) < PENTE_APPROCHE_MAX) return iMin;
+      // creux d'une vraie montée : on continue à chercher plus bas
+      iMin = i;
+    }
+  }
+  return 0;
+}
+
+export function piedDuVersant(alt: number[], pas: number): number {
+  const k1 = dernierCreuxInutile(alt, pas);
+  const reste = alt.slice(k1);
+  return k1 + Math.max(debutDeLaPente(reste, pas), piedReel(reste, pas), finApprocheDouce(reste, pas));
+}
+
+/** Un versant qui passe plus haut que le col (de plus de 30 m) n'est pas une montée de ce col :
+ *  on y arrive en descendant. Après la coupe du pied, un tel versant est retiré. */
+export const DEPASSEMENT_COL_MAX_M = 60;
+export function versantPassePlusHaut(v: VersantBiblio): boolean {
+  let max = -Infinity;
+  for (const a of v.profil) max = Math.max(max, a);
+  return max - v.profil[v.profil.length - 1] > DEPASSEMENT_COL_MAX_M;
+}
+
 export function versantSansFondDeVallee(v: VersantBiblio, altSommet: number): VersantBiblio {
   const pasProfil = v.profil.length > 1 ? v.longueur_m / (v.profil.length - 1) : 200;
-  const k = debutDeLaPente(v.profil, pasProfil);
+  const k = Math.min(v.profil.length - 2, piedDuVersant(v.profil, pasProfil));
   if (k * pasProfil < 1000) return v; // moins de 1 km de plat : on garde le versant tel quel
   const trace = decoderPolyligne(v.trace);
   const j = Math.min(trace.length - 2, Math.round((k * pasProfil) / 50));

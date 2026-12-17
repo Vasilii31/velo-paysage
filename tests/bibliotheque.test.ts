@@ -337,3 +337,43 @@ describe('0.7 : génération depuis les versants, tracés simplifiés, parcours 
     expect(idLivre({ col: 'n1', montee: 'Bagnères-de-Luchon', descente: 'Bossòst' })).toBe('livre-n1-bagneres-de-luchon-bossost');
   });
 });
+
+import { piedDuVersant, versantPassePlusHaut } from '../src/lib/bibliotheque';
+import { nommerVersants } from '../outils/bibliotheque/construire';
+
+describe('retouche 0.7 (Retours 0.7, R2)', () => {
+  const rampe = (de: number, n: number, pente: number, pas = 200) => Array.from({ length: n }, (_, i) => de + i * pas * pente);
+  it("coupe le détour par une bosse et l'approche douce (Aspin par Arreau)", () => {
+    // 4 km de bosse (+250 m), 3 km de descente, 8 km de vallée à 1 %, puis 11 km à 6,6 %
+    const bosse = rampe(470, 20, 0.0625);
+    const desc = rampe(bosse[19], 15, -0.04);
+    const vallee = rampe(desc[14], 40, 0.01);
+    const col = rampe(vallee[39], 56, 0.066);
+    const alt = [...bosse, ...desc, ...vallee, ...col];
+    const k = piedDuVersant(alt, 200);
+    expect(k).toBeGreaterThanOrEqual(70); // le pied est au bout de la vallée
+    expect(k).toBeLessThanOrEqual(78);
+  });
+  it('garde une vraie montée intermédiaire (Galibier par le Télégraphe)', () => {
+    const tele = rampe(712, 60, 0.07); // 12 km à 7 %
+    const desc = rampe(tele[59], 25, -0.03);
+    const gali = rampe(desc[24], 90, 0.068);
+    expect(piedDuVersant([...tele, ...desc, ...gali], 200)).toBeLessThan(5);
+  });
+  it("écarte un versant qui passe plus haut que le col", () => {
+    const v = (profil: number[]) => ({ profil }) as never;
+    expect(versantPassePlusHaut(v([500, 900, 1200, 1100]))).toBe(true);
+    expect(versantPassePlusHaut(v([500, 900, 1054, 1021]))).toBe(false); // 33 m : bruit du relief
+  });
+  it('donne des noms distincts aux versants homonymes', () => {
+    const lieu = (nom: string, lat: number, lng: number, rang: number): LieuB => ({ nom, detail: '', lat, lng, rang, pop: 0 });
+    const col = { lat: 45, lng: 6 };
+    const ligne = (lat0: number, lng0: number) => Array.from({ length: 30 }, (_, i) => ({ lat: lat0 + ((col.lat - lat0) * i) / 29, lng: lng0 + ((col.lng - lng0) * i) / 29 }));
+    const a = { v: { depart: '' } as never, trace: ligne(44.95, 6) };
+    const b = { v: { depart: '' } as never, trace: ligne(45, 5.95) };
+    const lieux = [lieu('Bourg', 44.97, 5.97, 3), lieu('Hameau', 45, 5.97, 1)];
+    nommerVersants(col, [a, b], lieux);
+    expect((a.v as { depart: string }).depart).toBe('Bourg');
+    expect((b.v as { depart: string }).depart).toBe('Bourg par Hameau');
+  });
+});
