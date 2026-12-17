@@ -1,7 +1,8 @@
 // Assemble les données des pays en fichiers statiques pour l'app (spec 0.4, § 2) :
 //   public/bibliotheque/index.json        tous les cols gardés (au moins un versant)
 //   public/bibliotheque/tuiles/<lat>_<lng>.json   versants des cols (tracés simplifiés), par dalle de 1° × 1°
-//   public/bibliotheque/versants/<id>.json        tracés complets des versants d'un col (spec 0.7, § 5.1)
+//   public/bibliotheque/versants/<lat>_<lng>.json tracés complets des versants, par col, regroupés par dalle (spec 0.7, § 5.1 ;
+//                                                 regroupés pour rester sous la limite de 20 000 fichiers de Cloudflare)
 // Les départs restent dans outils/bibliotheque/donnees (spec 0.7, § 5.2) : l'app ne les reçoit plus.
 //
 //   npx tsx outils/bibliotheque/assembler.ts
@@ -19,11 +20,11 @@ const SORTIE = join(ICI, '..', '..', 'public', 'bibliotheque');
 export function assembler(liste: DonneesPays[]): {
   index: IndexBibliotheque;
   tuiles: Record<string, TuileBibliotheque>;
-  traces: Record<string, string[]>;
+  traces: Record<string, Record<string, string[]>>;
 } {
   const cols: LigneIndex[] = [];
   const tuiles: Record<string, TuileBibliotheque> = {};
-  const traces: Record<string, string[]> = {};
+  const traces: Record<string, Record<string, string[]>> = {};
   const vus = new Set<string>();
   for (const d of liste) {
     for (const [id, c] of Object.entries(d.cols)) {
@@ -32,7 +33,7 @@ export function assembler(liste: DonneesPays[]): {
       const diff = Math.max(...c.versants.map((v) => v.fiets));
       const long = Math.max(...c.versants.map((v) => v.longueur_m));
       cols.push([id, c.nom, +c.lat.toFixed(5), +c.lng.toFixed(5), c.alt, d.pays, diff, c.versants.length, long]);
-      traces[id] = c.versants.map((v) => v.trace);
+      (traces[cleTuile(c)] ??= {})[id] = c.versants.map((v) => v.trace);
       const legers = c.versants.map((v) => ({ ...v, trace: encoderPolyligne(simplifierTrace(decoderPolyligne(v.trace))) }));
       (tuiles[cleTuile(c)] ??= {})[id] = { v: legers };
     }
@@ -62,7 +63,7 @@ function principal() {
   mkdirSync(join(SORTIE, 'versants'), { recursive: true });
   writeFileSync(join(SORTIE, 'index.json'), JSON.stringify(index));
   for (const [cle, t] of Object.entries(tuiles)) writeFileSync(join(SORTIE, 'tuiles', `${cle}.json`), JSON.stringify(t));
-  for (const [id, t] of Object.entries(traces)) writeFileSync(join(SORTIE, 'versants', `${id}.json`), JSON.stringify(t));
+  for (const [cle, t] of Object.entries(traces)) writeFileSync(join(SORTIE, 'versants', `${cle}.json`), JSON.stringify(t));
   console.log(`${index.cols.length} cols, ${Object.keys(tuiles).length} dalles, pays : ${index.pays.join(', ') || 'aucun'}`);
 }
 

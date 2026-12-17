@@ -48,21 +48,22 @@ export async function entreeDe(col: ColBiblio, fetchFn: typeof fetch = fetch): P
   return entreeTuile((await t)[col.id]);
 }
 
-const traces = new Map<string, Promise<string[] | null>>();
+const traces = new Map<string, Promise<Record<string, string[]> | null>>();
 
 /**
  * Tracés complets (polylignes encodées) des versants d'un col, pour la génération (spec 0.7, § 5.1).
  * null si le fichier manque (col hors bibliothèque) : on garde alors le tracé de la tuile.
  */
-export function tracesCompletes(col: Pick<ColBiblio, 'id'>, fetchFn: typeof fetch = fetch): Promise<string[] | null> {
-  let t = traces.get(col.id);
+export async function tracesCompletes(col: Pick<ColBiblio, 'id' | 'lat' | 'lng'>, fetchFn: typeof fetch = fetch): Promise<string[] | null> {
+  const cle = cleTuile(col);
+  let t = traces.get(cle);
   if (!t) {
-    t = fetchFn(`${BASE}versants/${col.id}.json`)
-      .then((r) => (r.ok && r.headers.get('content-type')?.includes('json') ? (r.json() as Promise<string[]>) : null))
+    t = fetchFn(`${BASE}versants/${cle}.json`)
+      .then((r) => (r.ok && r.headers.get('content-type')?.includes('json') ? (r.json() as Promise<Record<string, string[]>>) : null))
       .catch(() => null);
-    traces.set(col.id, t);
+    traces.set(cle, t);
   }
-  return t;
+  return (await t)?.[col.id] ?? null;
 }
 
 export async function versantsDe(col: ColBiblio, fetchFn: typeof fetch = fetch): Promise<VersantBiblio[]> {
