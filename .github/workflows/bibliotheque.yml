@@ -41,12 +41,17 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
       - name: Mois courant
         id: mois
-        run: echo "mois=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
+        env:
+          PAYS: ${{ inputs.pays }}
+        run: |
+          echo "mois=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
+          echo "pays=$(echo "$PAYS" | tr ',' '-')" >> "$GITHUB_OUTPUT"
       - name: Lieux habités déjà extraits
         uses: actions/cache/restore@v4
         with:
           path: outils/bibliotheque/cache
-          key: lieux-v6-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
+          key: lieux-v6-${{ steps.mois.outputs.pays }}-${{ steps.mois.outputs.mois }}-${{ github.run_id }}
+          restore-keys: lieux-v6-${{ steps.mois.outputs.pays }}-${{ steps.mois.outputs.mois }}-
       - name: Calcul des versants
         id: calcul
         env:
@@ -59,7 +64,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: outils/bibliotheque/cache
-          key: lieux-v6-${{ inputs.pays }}-${{ steps.mois.outputs.mois }}
+          key: lieux-v6-${{ steps.mois.outputs.pays }}-${{ steps.mois.outputs.mois }}-${{ github.run_id }}
         continue-on-error: true
       - name: Copie de secours des données
         if: always()
