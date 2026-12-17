@@ -655,7 +655,13 @@ export const enLieu = (n: NoeudOsm): LieuB => ({
 
 /** Pays voisins dont les villages servent aux cols frontaliers (spec 0.6, § 2.3). */
 export const VOISINS: Record<string, string[]> = {
-  FR: ['ES', 'AD', 'IT', 'CH', 'DE', 'BE', 'LU', 'MC']
+  FR: ['ES', 'AD', 'IT', 'CH', 'DE', 'BE', 'LU', 'MC'],
+  ES: ['FR', 'AD', 'PT'],
+  AD: ['FR', 'ES'],
+  IT: ['FR', 'CH', 'AT', 'SI', 'SM'],
+  CH: ['FR', 'IT', 'AT', 'DE', 'LI'],
+  AT: ['DE', 'CH', 'IT', 'SI', 'LI', 'CZ', 'SK', 'HU'],
+  SI: ['IT', 'AT', 'HR', 'HU']
 };
 const PRES_DES_COLS_M = 45_000;
 
