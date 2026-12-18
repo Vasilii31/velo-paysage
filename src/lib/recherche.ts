@@ -87,7 +87,7 @@ export async function chercherCol(texte: string): Promise<Lieu[]> {
     .slice(0, 10);
 }
 
-interface ElementOverpass {
+export interface ElementOverpass {
   lat: number;
   lon: number;
   tags?: Record<string, string>;
@@ -97,7 +97,7 @@ export const MESSAGE_SATURATION =
   'Les serveurs de cartes sont saturés. Réessaie dans une minute, ou tape un village de départ ci-dessous.';
 
 /** Interroge les serveurs Overpass l'un après l'autre jusqu'à une réponse. */
-async function overpass(requete: string, fetchFn: typeof fetch = fetch): Promise<ElementOverpass[]> {
+export async function overpass(requete: string, fetchFn: typeof fetch = fetch): Promise<ElementOverpass[]> {
   for (const serveur of SERVEURS_OVERPASS) {
     const arret = new AbortController();
     const minuterie = setTimeout(() => arret.abort(), DELAI_OVERPASS_MS);
@@ -292,4 +292,24 @@ export async function nomDuLieu(p: LatLng): Promise<string> {
   )) as ResultatNominatim;
   const a = r.address ?? {};
   return a.village ?? a.town ?? a.city ?? a.municipality ?? r.name ?? 'Point choisi';
+}
+
+/**
+ * Région d'un départ (spec 0.8, § 3.2) : le département en France, ailleurs la région, sinon le pays.
+ * null si Nominatim ne répond pas.
+ */
+export async function regionDe(p: LatLng): Promise<string | null> {
+  try {
+    const r = (await nominatim(`/reverse?lat=${p.lat}&lon=${p.lng}&format=jsonv2&zoom=8&addressdetails=1`)) as ResultatNominatim;
+    return regionDepuisAdresse(r.address ?? {});
+  } catch {
+    return null;
+  }
+}
+
+export function regionDepuisAdresse(a: Record<string, string>): string | null {
+  if (a.country_code === 'fr') return a.county ?? a.state_district ?? a.state ?? null;
+  const zone = a.state ?? a.region ?? a.county;
+  if (zone && a.country) return `${zone} (${a.country})`;
+  return zone ?? a.country ?? null;
 }

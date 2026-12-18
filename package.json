@@ -1,7 +1,7 @@
 {
   "name": "velo-paysage",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@types/google.maps": "^3.67.1",
     "@types/node": "^26.6.12",
@@ -22,7 +23,8 @@
     "typescript": "^6.0.3",
     "vite": "^8.4.2",
     "vite-plugin-pwa": "^2.0.0",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.0"
   },
   "dependencies": {
     "@googlemaps/markerclusterer": "^2.6.2"

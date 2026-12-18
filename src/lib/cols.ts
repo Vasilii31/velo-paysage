@@ -44,3 +44,28 @@ export function colsFaits(m: MarquesCols, sorties: Sortie[], parcours: Pick<Parc
   }
   return faits;
 }
+
+/** Un col gravi par le compte : date de la première montée et nombre de montées (spec 0.8, § 6.1). */
+export interface ColGravi {
+  id: string;
+  premiere: string; // ISO
+  montees: number;
+}
+
+/**
+ * Cols gravis d'après les sorties : ceux notés par la séance (sommet atteint, ou balade passée à moins de 100 m),
+ * et, pour les sorties sans cette note, le col d'un parcours de col terminé.
+ */
+export function colsGravis(sorties: Sortie[], colDe: Map<string, string>): Map<string, ColGravi> {
+  const res = new Map<string, ColGravi>();
+  for (const s of [...sorties].sort((a, b) => a.date.localeCompare(b.date))) {
+    if (s.fictive) continue;
+    const ids = s.cols ?? (s.termine && colDe.get(s.parcoursId) ? [colDe.get(s.parcoursId)!] : []);
+    for (const id of new Set(ids)) {
+      const g = res.get(id);
+      if (g) g.montees++;
+      else res.set(id, { id, premiere: s.date, montees: 1 });
+    }
+  }
+  return res;
+}

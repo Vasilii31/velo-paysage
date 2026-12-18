@@ -3,24 +3,23 @@
   import { onMount } from 'svelte';
   import { chargerIndex } from '../lib/biblio';
   import { classeDifficulte, type ColBiblio } from '../lib/bibliotheque';
-  import { colsFaits } from '../lib/cols';
-  import { listerParcoursLocaux, listerSorties } from '../lib/stockage';
+  import { colsGravis } from '../lib/cols';
   import { app } from '../etat.svelte';
+  import { donnees } from '../donnees.svelte';
 
   let { onRetour, onOuvrir }: { onRetour: () => void; onOuvrir: (c: ColBiblio) => void } = $props();
 
   let cols = $state<ColBiblio[]>([]);
-  let faits = $state<Set<string>>(new Set());
   let pret = $state(false);
+  let faits = $derived(
+    new Set([
+      ...app.marques.faits,
+      ...colsGravis(donnees.sorties, new Map(donnees.catalogue.filter((r) => r.colId).map((r) => [r.id, r.colId!]))).keys()
+    ])
+  );
 
   onMount(async () => {
-    const [idx, sorties, parcours] = await Promise.all([
-      chargerIndex(),
-      listerSorties().catch(() => []),
-      listerParcoursLocaux().catch(() => [])
-    ]);
-    cols = idx.cols;
-    faits = colsFaits(app.marques, sorties, parcours);
+    cols = (await chargerIndex()).cols;
     pret = true;
   });
 

@@ -14,6 +14,9 @@ export interface Reglages {
   zoomPhotos: number; // % de zoom avant entre deux photos (0 à 60)
   dureeFondu: number; // secondes de fondu entre deux photos (0,3 à 2)
   photosAvance: number; // photos préchargées : 0 = automatique (jusqu'à 3), sinon 1 à 3
+  // Ajouts de la 0.8 (réglages du compte)
+  objectifSemaine: number; // séances par semaine (spec 0.8, § 5.5)
+  echauffement: boolean; // 5 min au niveau 3 avant le départ (§ 5.1)
 }
 
 export const REGLAGES_DEFAUT: Reglages = {
@@ -29,7 +32,9 @@ export const REGLAGES_DEFAUT: Reglages = {
   miniCarte: true,
   zoomPhotos: 15,
   dureeFondu: 1.2,
-  photosAvance: 0
+  photosAvance: 0,
+  objectifSemaine: 3,
+  echauffement: true
 };
 
 export const BORNES = {
@@ -38,7 +43,8 @@ export const BORNES = {
   delaiAnnonce: [5, 20],
   zoomPhotos: [0, 60],
   dureeFondu: [0.3, 2],
-  photosAvance: [0, 3]
+  photosAvance: [0, 3],
+  objectifSemaine: [1, 7]
 } as const;
 
 const CLE = 'velo.reglages.v2';
@@ -63,7 +69,9 @@ export function normaliser(r: Reglages): Reglages {
     miniCarte: r.miniCarte !== false,
     zoomPhotos: borner(Math.round(r.zoomPhotos / 5) * 5, ...BORNES.zoomPhotos),
     dureeFondu: borner(Math.round(r.dureeFondu * 10) / 10, ...BORNES.dureeFondu),
-    photosAvance: borner(Math.round(r.photosAvance ?? 0), ...BORNES.photosAvance)
+    photosAvance: borner(Math.round(r.photosAvance ?? 0), ...BORNES.photosAvance),
+    objectifSemaine: borner(Math.round(r.objectifSemaine ?? 3), ...BORNES.objectifSemaine),
+    echauffement: r.echauffement !== false
   };
 }
 

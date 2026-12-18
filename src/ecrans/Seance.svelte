@@ -8,16 +8,25 @@
   import { SourceSimulee } from '../lib/cadence';
   import { bip, chargerGoogleMaps, garderEcranAllume, libererEcran } from '../lib/appareil';
   import { Compteur, comparer, ecartCourse, ecartTexte, estEnregistrable, dureeTexte, positionA, reference, tempsA, type Sortie } from '../lib/sorties';
-  import { ecrireSorties, listerSorties } from '../lib/stockage';
+  import { etoilesSemaine } from '../lib/sorties';
+  import { colsGravis } from '../lib/cols';
+  import { chargerIndex } from '../lib/biblio';
+  import type { ColBiblio } from '../lib/bibliotheque';
+  import { distance } from '../lib/geo';
   import { app } from '../etat.svelte';
+  import { donnees } from '../donnees.svelte';
+  import Etoiles from '../composants/Etoiles.svelte';
 
-  let { parcours, onQuitter }: { parcours: Parcours; onQuitter: (message?: string) => void } = $props();
+  /** fantome : undefined = meilleur temps du compte (par défaut), null = personne (spec 0.8, § 2.3). */
+  let { parcours, fantome: fantomeChoisi = undefined, onQuitter }: { parcours: Parcours; fantome?: Sortie | null; onQuitter: (message?: string) => void } =
+    $props();
 
   // La séance porte sur un seul parcours : on lit sa valeur initiale volontairement.
   // svelte-ignore state_referenced_locally
   const P = parcours;
   const pts = P.points;
   const reglages = app.reglages;
+  const NIVEAU_ECHAUFFEMENT_INITIAL = 3;
   const source = app.source();
   const simulee = source instanceof SourceSimulee ? source : null;
   let annonceur = new Annonceur(pts, reglages);
@@ -59,7 +68,7 @@
   let d = $state(0);
   let v = $state(0);
   let cadence = $state(0);
-  let niveau = $state(reglages.niveauPlat);
+  let niveau = $state(reglages.echauffement ? NIVEAU_ECHAUFFEMENT_INITIAL : reglages.niveauPlat);
   let pente = $state(0);
   let annonce = $state<{ niveau: number; ecart: number; resteS: number } | null>(null);
   let enPause = $state(true);
@@ -68,6 +77,51 @@
   let erreur = $state<string | null>(null);
   let cadenceSimulee = $state(0);
   let trou = $state<{ de: number; a: number } | null>(null);
+
+  // --- Échauffement (spec 0.8, § 5.1) : 5 min au niveau 3 avant le départ, temps de pédalage.
+  const DUREE_ECHAUFFEMENT_S = 300;
+  const NIVEAU_ECHAUFFEMENT = 3;
+  const ZOOM_ECHAUFFEMENT = 0.12; // la première photo s'approche doucement pendant l'échauffement
+  let echauffement = $state(!!reglages.echauffement);
+  let echauffe = $state(0); // secondes pédalées pendant l'échauffement
+  let finEchauffementMs = 0; // le zoom de l'échauffement se résorbe en 3 s après le départ
+  let zoomEchauffementFin = 0;
+  function passerEchauffement() {
+    if (!echauffement) return;
+    echauffement = false;
+    finEchauffementMs = performance.now();
+    zoomEchauffementFin = ZOOM_ECHAUFFEMENT * Math.min(1, echauffe / DUREE_ECHAUFFEMENT_S);
+    annonceur = new Annonceur(pts, reglages);
+    // Le niveau du début est annoncé comme un changement habituel.
+    const debut = annonceur.maj(0, 0, 0).niveau;
+    if (debut !== niveau) {
+      montrerRepere(`C'est parti : niveau ${debut}`);
+      if (reglages.son) bip();
+    } else montrerRepere("C'est parti !");
+    niveau = debut;
+  }
+  function zoomEchauffement(maintenant: number): number {
+    if (echauffement) return ZOOM_ECHAUFFEMENT * Math.min(1, echauffe / DUREE_ECHAUFFEMENT_S);
+    if (!zoomEchauffementFin) return 0;
+    const f = Math.min(1, (maintenant - finEchauffementMs) / 3000);
+    return zoomEchauffementFin * (1 - f * f * (3 - 2 * f));
+  }
+  const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+  // --- Capteur (spec 0.8, § 5.4) : messages si aucune mesure n'arrive au début de la séance.
+  let premiereMesure = false;
+  let messageCapteur = $state<0 | 1 | 2>(0);
+  async function reessayerCapteur() {
+    debutMs = performance.now();
+    messageCapteur = 0;
+    await app.connecterCapteur();
+  }
+
+  // --- Fin de séance (spec 0.8, § 5.5)
+  let etoilesAvant = $state(0);
+  let etoilesApres = $state(0);
+  let nouveauxCols = $state<string[]>([]);
+  let colsBiblio: ColBiblio[] = [];
 
   // --- Repères de progression et compte à rebours (spec 0.5, R7)
   let repere = $state<string | null>(null);
@@ -226,11 +280,14 @@
     image = requestAnimationFrame(animerZoom);
     const maintenant = performance.now();
     const dAffiche = termine ? d : Math.min(total, d + v * Math.min(0.25, (maintenant - dernierTic) / 1000));
+    const extra = zoomEchauffement(maintenant);
     emp.forEach((e, k) => {
-      const ech = zoomMax && (k === visible || k === ancien) ? zoomDe(occ, e.rang, dAffiche, zoomMax) : 1;
-      if (!e.div || Math.abs(ech - echellesAffichees[k]) < 0.0005) return;
+      const base = zoomMax && (k === visible || k === ancien) ? zoomDe(occ, e.rang, dAffiche, zoomMax) : 1;
+      const ech = k === visible ? base * (1 + extra) : base;
+      if (!e.div || Math.abs(ech - echellesAffichees[k]) < 0.0001) return;
       echellesAffichees[k] = ech;
-      e.div.style.transform = `scale(${ech.toFixed(4)})`;
+      // Couche graphique à part, agrandie par la carte graphique sans recalage au pixel (spec 0.8, § 5.2).
+      e.div.style.transform = `translate3d(0, 0, 0) scale3d(${ech.toFixed(5)}, ${ech.toFixed(5)}, 1)`;
     });
   }
 
@@ -282,7 +339,7 @@
   }
 
   $effect(() => {
-    if ((miniVisible || trou) && conteneurCarte) creerCarte().catch(() => {});
+    if (miniVisible && conteneurCarte) creerCarte().catch(() => {});
   });
 
   function tic() {
@@ -295,7 +352,18 @@
     if (simulee) simulee.valeur = cadenceSimulee;
     capteurPerdu = !simulee && source?.etat() !== 'connecte';
     cadence = source ? source.cadence(maintenant) : 0;
+    if (cadence > 0) premiereMesure = true;
+    messageCapteur = simulee || premiereMesure || capteurPerdu ? 0 : t > 30 ? 2 : t > 10 ? 1 : 0;
     pente = pts[indexA(pts, d)].pente;
+
+    if (echauffement) {
+      v = 0;
+      enPause = cadence === 0;
+      niveau = NIVEAU_ECHAUFFEMENT;
+      if (cadence > 0) echauffe += dt;
+      if (echauffe >= DUREE_ECHAUFFEMENT_S) passerEchauffement();
+      return;
+    }
     v = vitesse(cadence, pente, reglages);
     enPause = v === 0;
 
@@ -352,8 +420,9 @@
 
   onMount(async () => {
     garderEcranAllume();
-    listerSorties()
-      .then((toutes) => (ref = reference(toutes, P.id, !!simulee)))
+    ref = fantomeChoisi === undefined ? reference(donnees.sorties, P.id, !!simulee) : fantomeChoisi;
+    chargerIndex()
+      .then((i) => (colsBiblio = i.cols))
       .catch(() => {});
     try {
       await chargerGoogleMaps();
@@ -408,20 +477,43 @@
   });
 
   /** Enregistre la sortie (pas en simulation) ; renvoie le texte du résultat. */
+  /** Cols gravis pendant la sortie (spec 0.8, § 6.1) : sommet atteint, ou balade passée à moins de 100 m. */
+  function colsDeLaSortie(): string[] {
+    if (P.colId) return d >= dSommet - 30 ? [P.colId] : [];
+    const res = new Set<string>();
+    const fin = indexA(pts, d);
+    const proches = colsBiblio.filter((c) => pts.some((p, i) => i <= fin && i % 5 === 0 && Math.abs(p.lat - c.lat) < 0.002 && Math.abs(p.lng - c.lng) < 0.003));
+    for (const c of proches) {
+      for (let i = 0; i <= fin; i++) {
+        if (distance(pts[i], c) <= 100) {
+          res.add(c.id);
+          break;
+        }
+      }
+    }
+    return [...res];
+  }
+
   async function enregistrer(fini: boolean): Promise<Sortie | null> {
-    if (enregistree || simulee || !estEnregistrable(compteur.distance, compteur.duree)) return null;
+    const total15 = compteur.duree + echauffe >= 15 * 60;
+    if (enregistree || simulee || !(estEnregistrable(compteur.distance, compteur.duree) || total15)) return null;
     enregistree = true;
-    const s = compteur.sortie(P, fini);
+    const s: Sortie = { ...compteur.sortie(P, fini), echauffement_s: Math.round(echauffe), cols: colsDeLaSortie() };
+    const avant = colsGravis(donnees.sorties, new Map(donnees.catalogue.filter((r) => r.colId).map((r) => [r.id, r.colId!])));
+    etoilesAvant = etoilesSemaine(donnees.sorties);
     try {
-      await ecrireSorties([s]);
+      await donnees.enregistrerSortie(s);
     } catch {
       return null;
     }
+    etoilesApres = etoilesSemaine(donnees.sorties);
+    const noms = new Map(colsBiblio.map((c) => [c.id, c.nom]));
+    nouveauxCols = (s.cols ?? []).filter((id) => !avant.has(id)).map((id) => noms.get(id) ?? (P.colId === id ? P.nom : 'un col'));
     return s;
   }
 
   async function terminer() {
-    const precedentes = simulee ? [] : await listerSorties().catch(() => []);
+    const precedentes = simulee ? [] : donnees.sorties.slice();
     const s = await enregistrer(true);
     if (courseActive && ref) {
       const gain = ref.duree_s - (compteur.duree + decalage);
@@ -445,8 +537,15 @@
   async function quitter() {
     if (termine) return onQuitter();
     const s = await enregistrer(false);
+    if (s && etoilesApres > etoilesAvant) {
+      // Séance arrêtée en route mais assez longue : l'étoile de la semaine s'affiche quand même.
+      termine = true;
+      arretee = true;
+      return;
+    }
     onQuitter(s ? `${km(s.distance_m)} km en ${dureeTexte(s.duree_s)}, enregistré` : undefined);
   }
+  let arretee = $state(false);
 
   // Simulation : se placer n'importe où sur le parcours (spec 0.3)
   function allerA(dist: number) {
@@ -569,18 +668,56 @@
     <div class="repere">{repere}</div>
   {/if}
 
+  {#if echauffement && !erreur}
+    <div class="echauffement">
+      <span>Échauffement · {mmss(Math.max(0, DUREE_ECHAUFFEMENT_S - echauffe))}</span>
+      <button class="passer" onclick={passerEchauffement}>Passer</button>
+    </div>
+  {/if}
+  {#if trou && !termine}
+    <div class="trou">Pas de photo ici, encore {Math.max(10, Math.round((trou.a - d) / 10) * 10)} m</div>
+  {/if}
+
   {#if erreur}
     <div class="message">{erreur}</div>
   {:else if termine}
     <div class="message bravo">
-      <h2>Bravo !</h2>
+      <h2>{arretee ? 'Belle séance !' : 'Bravo !'}</h2>
       <p>
-        {km(compteur.distance)} km · {duree(compteur.duree)} · {Math.round(compteur.montee)} m de montée ·
-        {Math.round((compteur.distance / Math.max(1, compteur.duree)) * 3.6)} km/h de moyenne
+        {km(compteur.distance)} km · {duree(compteur.duree + echauffe)} · {Math.round(compteur.montee)} m de montée ·
+        {Math.round(compteur.cadenceMoyenne())} tr/min de moyenne
       </p>
-      {#if bravo}<p class="record">{bravo}</p>{/if}
+      {#if bravo && !arretee}<p class="record">{bravo}</p>{/if}
+      {#each nouveauxCols as c (c)}<p class="nouveau-col">Nouveau col dans ta collection : {c}</p>{/each}
+      {#if etoilesApres}
+        <div class="etoiles-fin">
+          <span>Cette semaine</span>
+          <Etoiles n={etoilesApres} objectif={reglages.objectifSemaine} anime={etoilesApres > etoilesAvant ? etoilesApres - 1 : null} taille={44} />
+        </div>
+        {#if etoilesApres > etoilesAvant && etoilesApres === reglages.objectifSemaine}
+          <p class="objectif">Objectif de la semaine atteint !</p>
+        {:else if etoilesApres > etoilesAvant && etoilesApres > reglages.objectifSemaine}
+          <p class="objectif">Étoile bonus !</p>
+        {/if}
+      {/if}
       <button class="bouton" onclick={() => onQuitter()}>Retour</button>
     </div>
+  {:else if messageCapteur && !echauffement}
+    <div class="message">
+      {#if messageCapteur === 1}
+        Pédale quelques tours pour réveiller le capteur
+      {:else}
+        Capteur introuvable : vérifie qu’il est bien fixé sur la manivelle
+        <div><button class="bouton" onclick={reessayerCapteur}>Réessayer</button></div>
+      {/if}
+    </div>
+  {:else if messageCapteur && echauffement}
+    <div class="message">
+      {messageCapteur === 1 ? 'Pédale quelques tours pour réveiller le capteur' : 'Capteur introuvable : vérifie qu’il est bien fixé sur la manivelle'}
+      {#if messageCapteur === 2}<div><button class="bouton" onclick={reessayerCapteur}>Réessayer</button></div>{/if}
+    </div>
+  {:else if echauffement}
+    {#if enPause}<div class="message">Pédale pour commencer l’échauffement</div>{/if}
   {:else if capteurPerdu}
     <div class="message">Capteur déconnecté – reconnexion…</div>
   {:else if enPause}
@@ -595,14 +732,11 @@
     </div>
   {/if}
 
-  <div class="mini" class:cachee={!miniVisible && !trou} class:grande={!!trou}>
+  <div class="mini" class:cachee={!miniVisible}>
     <div class="fond-carte" bind:this={conteneurCarte}></div>
-    {#if trou}
-      <div class="trou">Pas de photo ici, encore {Math.max(10, Math.round((trou.a - d) / 10) * 10)} m</div>
-    {/if}
     <button class="voile-carte" aria-label="Masquer la mini-carte" onclick={basculerMiniCarte}></button>
   </div>
-  {#if !miniVisible && !trou}
+  {#if !miniVisible}
     <button class="ouvrir-carte" onclick={basculerMiniCarte}>Carte</button>
   {/if}
 
@@ -650,7 +784,7 @@
   .seance { position: fixed; inset: 0; background: #000; overflow: hidden; }
   .panorama {
     position: absolute; inset: 0; opacity: 0; transition: opacity 0.4s ease; transform-origin: 50% 45%;
-    pointer-events: none;
+    pointer-events: none; will-change: transform, opacity; backface-visibility: hidden; transform: translate3d(0, 0, 0);
   }
   .panorama.visible { opacity: 1; }
   .quitter {
@@ -684,13 +818,21 @@
     box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5); transition: all 0.5s ease;
   }
   .mini.cachee { opacity: 0; pointer-events: none; }
-  .mini.grande { right: 50%; bottom: 50%; transform: translate(50%, 50%); width: 60vh; height: 45vh; }
   .fond-carte { position: absolute; inset: 0; background: #24303b; }
   .voile-carte { position: absolute; inset: 0; background: transparent; }
   .trou {
-    position: absolute; left: 0; right: 0; top: 0; z-index: 1; pointer-events: none;
-    background: rgba(0, 0, 0, 0.7); padding: 10px 14px; font-size: 3vh; font-weight: 700; text-align: center;
+    position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 3; pointer-events: none;
+    background: rgba(0, 0, 0, 0.6); border-radius: 12px; padding: 6px 16px; font-size: 2.6vh; font-weight: 600; white-space: nowrap;
   }
+  .echauffement {
+    position: absolute; top: calc(16px + 8vh); left: 50%; transform: translateX(-50%); z-index: 3;
+    display: flex; align-items: center; gap: 16px; background: rgba(232, 145, 45, 0.92); color: #10161c;
+    border-radius: 16px; padding: 10px 14px 10px 24px; font-size: 4.5vh; font-weight: 800; white-space: nowrap;
+  }
+  .passer { background: rgba(16, 22, 28, 0.85); color: #fff; border-radius: 12px; padding: 8px 18px; font-size: 2.8vh; font-weight: 700; }
+  .etoiles-fin { display: flex; align-items: center; justify-content: center; gap: 16px; font-size: 3vh; margin: 8px 0 12px; }
+  .objectif { font-size: 4vh; font-weight: 800; color: #f2c230; }
+  .nouveau-col { font-size: 3.4vh; font-weight: 700; color: #7db8ea; }
   .ouvrir-carte {
     /* au-dessus du bandeau du bas, sinon le toucher tombe sur le bandeau (spec 0.7, § 4.5) */
     position: absolute; right: 16px; bottom: calc(9vh + max(32px, 5vh) + max(15px, 2.2vh) + 64px); z-index: 4;
@@ -740,7 +882,9 @@
   .compact .profil { height: 26px; margin-top: 2px; }
   .compact .cycliste { width: 22px; height: 22px; }
   .compact .mini { width: 110px; height: 110px; bottom: 72px; right: 8px; }
-  .compact .mini.grande { width: 60vw; height: 60vh; bottom: 50%; right: 50%; }
+  .compact .echauffement { top: 48px; font-size: 18px; padding: 6px 8px 6px 14px; }
+  .compact .passer { font-size: 14px; padding: 4px 10px; }
+  .compact .trou { top: 8px; font-size: 13px; }
   .compact .ouvrir-carte { bottom: 72px; right: 8px; padding: 6px 12px; font-size: 14px; }
   .simulation { display: flex; gap: 12px; align-items: center; font-size: 16px; color: var(--doux); }
   .simulation input { flex: 1; }

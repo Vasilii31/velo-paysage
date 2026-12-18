@@ -6,16 +6,18 @@ import type { Sortie } from './sorties';
 const BASE = 'velo';
 const TABLE = 'parcours';
 const SORTIES = 'sorties';
+const ENVOIS = 'envois'; // envois au serveur en attente (spec 0.8, § 2.3)
 
 function ouvrir(): Promise<IDBDatabase> {
   return new Promise((resoudre, rejeter) => {
-    const req = indexedDB.open(BASE, 2);
+    const req = indexedDB.open(BASE, 3);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(TABLE)) db.createObjectStore(TABLE, { keyPath: 'id' });
       if (!db.objectStoreNames.contains(SORTIES)) {
         db.createObjectStore(SORTIES, { keyPath: 'id' }).createIndex('parcours', 'parcoursId');
       }
+      if (!db.objectStoreNames.contains(ENVOIS)) db.createObjectStore(ENVOIS, { keyPath: 'cle' });
     };
     req.onsuccess = () => resoudre(req.result);
     req.onerror = () => rejeter(req.error);
@@ -137,40 +139,75 @@ export async function chargerParcours(id: string): Promise<Parcours | null> {
   return null;
 }
 
-/**
- * Parcours livrés avec l'app (spec 0.7, § 6) : copiés une fois dans les parcours de l'appareil, où ils se
- * suppriment comme les autres. Un parcours déjà copié n'est jamais recopié, même supprimé.
- */
-const CLE_LIVRES = 'velo.livres.v1';
-export async function importerParcoursLivres(fetchFn: typeof fetch = fetch): Promise<number> {
-  let deja: string[] = [];
-  try {
-    deja = JSON.parse(localStorage.getItem(CLE_LIVRES) ?? '[]');
-  } catch {
-    deja = [];
-  }
-  let liste: { id: string }[];
-  try {
-    const rep = await fetchFn(`${import.meta.env.BASE_URL}parcours/index.json`);
-    if (!rep.ok || !rep.headers.get('content-type')?.includes('json')) return 0;
-    liste = await rep.json();
-  } catch {
-    return 0;
-  }
-  let n = 0;
-  for (const { id } of liste) {
-    if (deja.includes(id)) continue;
-    try {
-      const rep = await fetchFn(`${import.meta.env.BASE_URL}parcours/${id}.json`);
-      if (!rep.ok) continue;
-      const p = (await rep.json()) as Parcours;
-      if (!(await lireParcoursLocal(id).catch(() => null))) await ecrireParcoursLocal(p);
-      deja.push(id);
-      localStorage.setItem(CLE_LIVRES, JSON.stringify(deja));
-      n++;
-    } catch {
-      /* réessayé au prochain lancement */
-    }
-  }
-  return n;
+/** Remplace les sorties de l'appareil par celles du compte (copie de la base), en gardant les fictives. */
+export async function remplacerSorties(liste: Sortie[], garder: (s: Sortie) => boolean): Promise<void> {
+  const locales = await listerSorties();
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const tx = db.transaction(SORTIES, 'readwrite');
+    const st = tx.objectStore(SORTIES);
+    const ids = new Set(liste.map((s) => s.id));
+    locales.forEach((s) => {
+      if (!ids.has(s.id) && !garder(s)) st.delete(s.id);
+    });
+    liste.forEach((s) => st.put(s));
+    tx.oncomplete = () => resoudre();
+    tx.onerror = () => rejeter(tx.error);
+  });
+}
+
+/** Vide les parcours et les sorties de l'appareil (départ à zéro de la 0.8, § 2.3). */
+export async function viderAppareil(): Promise<void> {
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const tx = db.transaction([TABLE, SORTIES], 'readwrite');
+    tx.objectStore(TABLE).clear();
+    tx.objectStore(SORTIES).clear();
+    tx.oncomplete = () => resoudre();
+    tx.onerror = () => rejeter(tx.error);
+  });
+}
+
+// --- Envois en attente ---------------------------------------------------------
+
+export interface Envoi {
+  cle: string; // « parcours:id », « sortie:id »… : un nouvel envoi de la même clé remplace l'ancien
+  methode: 'PUT' | 'DELETE';
+  chemin: string;
+  corps?: unknown;
+  quand: number;
+}
+
+export async function ajouterEnvoi(e: Envoi): Promise<void> {
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const tx = db.transaction(ENVOIS, 'readwrite');
+    tx.objectStore(ENVOIS).put(e);
+    tx.oncomplete = () => resoudre();
+    tx.onerror = () => rejeter(tx.error);
+  });
+}
+
+export async function listerEnvois(): Promise<Envoi[]> {
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const req = db.transaction(ENVOIS).objectStore(ENVOIS).getAll();
+    req.onsuccess = () => resoudre(((req.result as Envoi[]) ?? []).sort((a, b) => a.quand - b.quand));
+    req.onerror = () => rejeter(req.error);
+  });
+}
+
+export async function retirerEnvoi(cle: string, quand: number): Promise<void> {
+  const db = await ouvrir();
+  return new Promise((resoudre, rejeter) => {
+    const tx = db.transaction(ENVOIS, 'readwrite');
+    const st = tx.objectStore(ENVOIS);
+    const req = st.get(cle);
+    req.onsuccess = () => {
+      // Pas d'effacement si un envoi plus récent a remplacé celui-ci pendant le transfert.
+      if ((req.result as Envoi | undefined)?.quand === quand) st.delete(cle);
+    };
+    tx.oncomplete = () => resoudre();
+    tx.onerror = () => rejeter(tx.error);
+  });
 }

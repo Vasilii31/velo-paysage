@@ -9,7 +9,6 @@ export const PAS_M = 10; // un point tous les 10 m
 export const LISSAGE_M = 200; // lissage du profil sur 200 m (spec 0.2, Q6)
 export const PENTE_MAX = 12; // pentes plafonnées à ±12 %
 export const SEUIL_AVERTISSEMENT_RELIEF = 0.2; // plus de 20 % du parcours au plafond : profil douteux
-export const SEUIL_VARIANTE = 0.05; // plus de 5 % sans photo : on essaie la variante par les routes
 export const DISTANCE_MAX_PHOTO_M = 20; // photo trop loin du parcours : écartée
 export const TROU_M = 100; // passages sans photo signalés à partir de 100 m
 
@@ -304,48 +303,21 @@ export function trousDeCouverture(p: Parcours, seuil = TROU_M): { de: number; a:
   return trous;
 }
 
-/** Trace rééchantillonnée et ses photos. */
-async function traceEtPhotos(
-  passages: LatLng[],
-  profil: ProfilItineraire,
-  cle: string,
-  progres?: Progression
-) {
-  const trace = await calculerTrace(passages, profil);
-  const echantillons = reechantillonner(trace, PAS_M);
-  const panos = await trouverPanoramas(
-    echantillons.map((e) => e.p),
-    cle,
-    progres,
-    profil === 'velo' ? 'Photos Street View' : 'Photos de la variante par les routes'
-  );
-  return { echantillons, panos };
-}
-
-export async function preparerParcours(entree: Demande, cle: string, progres?: Progression): Promise<Parcours> {
+/**
+ * Prépare une balade : itinéraire vélo tracé, photos, altitudes. Un seul itinéraire, celui qui a été tracé :
+ * la variante automatique par les routes est supprimée (spec 0.8, § 7.2).
+ */
+export async function preparerParcours(entree: Demande, cle: string, progres?: Progression, signal?: AbortSignal): Promise<Parcours> {
   // Copie simple (les objets réactifs de l'interface ne peuvent pas être enregistrés tels quels).
   const demande: Demande = { ...entree, passages: entree.passages.map((p) => ({ lat: p.lat, lng: p.lng })), profilsConnus: undefined };
   progres?.('Itinéraire', 0, 1);
-  let choix = await traceEtPhotos(demande.passages, 'velo', cle, progres);
-  const avertissements: string[] = [];
-  if (partSansPhoto(choix.panos) > SEUIL_VARIANTE) {
-    try {
-      progres?.('Variante par les routes', 0, 1);
-      const variante = await traceEtPhotos(demande.passages, 'voiture', cle, progres);
-      if (partSansPhoto(variante.panos) < partSansPhoto(choix.panos)) {
-        choix = variante;
-        avertissements.push('Itinéraire ajusté pour rester sur des routes photographiées.');
-      }
-    } catch {
-      /* on garde l'itinéraire vélo */
-    }
-  }
-  const altitudes = await obtenirAltitudes(
-    choix.echantillons.map((e) => e.p),
-    progres,
-    entree.profilsConnus ?? []
-  );
-  return construireParcours(demande, choix.echantillons, altitudes, choix.panos, avertissements);
+  const trace = await calculerTrace(demande.passages, 'velo');
+  const echantillons = reechantillonner(trace, PAS_M);
+  const panos = await trouverPanoramas(echantillons.map((e) => e.p), cle, progres, 'Photos Street View', 8, signal);
+  progres?.('Altitudes', 0, 1);
+  const altitudes = await obtenirAltitudes(echantillons.map((e) => e.p), progres, entree.profilsConnus ?? []);
+  if (signal?.aborted) throw new DOMException('Préparation annulée', 'AbortError');
+  return construireParcours(demande, echantillons, altitudes, panos, []);
 }
 
 // --- Génération depuis les versants de la bibliothèque (spec 0.7, § 3) -------

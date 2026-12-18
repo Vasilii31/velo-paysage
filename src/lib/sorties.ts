@@ -16,6 +16,11 @@ export interface Sortie {
   fictive?: boolean; // performance inventée pour tester l'affichage (spec 0.4, § 6)
   /** Temps de pédalage (s) au passage de chaque tranche de 100 m : passages[k] à k × 100 m (spec 0.5, R8). */
   passages?: number[];
+  // Ajouts de la 0.8
+  echauffement_s?: number; // échauffement avant le départ, hors temps du parcours (§ 5.1)
+  cols?: string[]; // cols de la bibliothèque gravis pendant la sortie (§ 6.1)
+  prenom?: string; // sorties d'un autre compte (choix du fantôme)
+  moi?: boolean;
 }
 
 export const PAS_PASSAGE_M = 100;
@@ -52,6 +57,10 @@ export class Compteur {
     this.montee += Math.max(0, dMontee);
     this.cadenceTemps += cadence * dt;
     this.niveauTemps += niveau * dt;
+  }
+
+  cadenceMoyenne(): number {
+    return this.duree ? this.cadenceTemps / this.duree : 0;
   }
 
   sortie(parcours: { id: string; nom: string; longueur_m: number }, termine: boolean): Sortie {
@@ -253,3 +262,34 @@ export function passagesFictifs(p: Parcours, r: Reglages, allure: number, alea =
   }
   return { temps, fin: t };
 }
+
+// --- Objectif de la semaine (spec 0.8, § 5.5) -------------------------------------
+
+export const SEANCE_MIN_S = 15 * 60; // une séance compte à partir de 15 min de pédalage, échauffement compris
+
+const jourLocal = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+/** Jours (AAAA-MM-JJ, heure locale) où une séance d'au moins 15 min a été faite. */
+export function joursRoules(sorties: Sortie[], minimum = SEANCE_MIN_S): Set<string> {
+  const jours = new Set<string>();
+  for (const s of sorties) {
+    if (s.fictive) continue;
+    if (s.duree_s + (s.echauffement_s ?? 0) >= minimum) jours.add(jourLocal(new Date(s.date)));
+  }
+  return jours;
+}
+
+/** Étoiles de la semaine de `jour` : une par jour roulé, au plus une par jour. */
+export function etoilesSemaine(sorties: Sortie[], jour = new Date()): number {
+  const debut = debutSemaine(jour);
+  const jours = joursRoules(sorties);
+  let n = 0;
+  for (let k = 0; k < 7; k++) {
+    const d = new Date(debut);
+    d.setDate(d.getDate() + k);
+    if (jours.has(jourLocal(d))) n++;
+  }
+  return n;
+}
+
+export { jourLocal };

@@ -1,9 +1,21 @@
-// Déploiement sur Cloudflare Workers (fichiers statiques uniquement, sans code serveur).
+// Déploiement sur Cloudflare Workers : fichiers statiques de l'app, et code serveur pour /api (spec 0.8, § 2).
+// Secrets à ajouter dans le tableau de bord (jamais dans ce fichier) : ADMIN_EMAIL, ACCESS_TEAM.
 {
   "name": "velo-paysage",
+  "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
   "assets": {
     "directory": "./dist",
-    "not_found_handling": "single-page-application"
-  }
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "velo-paysage",
+      "database_id": "94ef15fa-dcca-4481-aa8f-7b103d162b09"
+    }
+  ],
+  "observability": { "enabled": true }
 }

@@ -4,26 +4,30 @@
   import { onDestroy, onMount } from 'svelte';
   import { MarkerClusterer } from '@googlemaps/markerclusterer';
   import type { Parcours } from '../lib/parcours';
-  import { CLE_GOOGLE, chargerGoogleMaps, pleinEcran } from '../lib/appareil';
+  import { CLE_GOOGLE, chargerGoogleMaps, pleinEcran, urlVignette } from '../lib/appareil';
   import { bluetoothDisponible } from '../lib/cadence';
   import { app } from '../etat.svelte';
   import { chargerIndex, chercherDansBiblio, entreeDe, monteeEnVersant, profilVersant, traceVersant, tracesCompletes } from '../lib/biblio';
   import { classeDifficulte, COULEURS_DIFFICULTE, decoderPolyligne, type ColBiblio, type VersantBiblio } from '../lib/bibliotheque';
-  import { colsFaits, MARQUES_VIDES } from '../lib/cols';
+  import { colsGravis } from '../lib/cols';
   import { dureeTexte, sortieDeVersants } from '../lib/composition';
   import { nomsVersants } from '../lib/departs';
-  import { distance } from '../lib/geo';
-  import { chercherCol, proposerMontees, type Lieu } from '../lib/recherche';
+  import { chercherCol, proposerMontees, regionDe, type Lieu } from '../lib/recherche';
   import { preparerDepuisVersants, type TronconVersant } from '../lib/preparation';
-  import { ecrireParcoursLocal, listerParcoursLocaux, listerSorties } from '../lib/stockage';
+  import { donnees } from '../donnees.svelte';
+  import type { ParcoursResume } from '../lib/partage';
+  import { etoilesSemaine, tempsEstime } from '../lib/sorties';
   import Profil from '../composants/Profil.svelte';
+  import Etoiles from '../composants/Etoiles.svelte';
+  import Generation from '../composants/Generation.svelte';
 
-  type Destination = 'bibliotheque' | 'parcours' | 'favoris' | 'sorties' | 'balade' | 'reglages';
+  type Destination = 'bibliotheque' | 'parcours' | 'favoris' | 'sorties' | 'balade' | 'reglages' | 'cols';
   let {
     annonce = null,
     onAnnonceVue,
     onDemarrer,
     onAller,
+    onFiche,
     colAOuvrir = null,
     onColOuvert
   }: {
@@ -31,6 +35,7 @@
     onAnnonceVue: () => void;
     onDemarrer: (p: Parcours) => void;
     onAller: (d: Destination) => void;
+    onFiche: (r: ParcoursResume) => void;
     colAOuvrir?: ColBiblio | null;
     onColOuvert?: () => void;
   } = $props();
@@ -39,7 +44,6 @@
   const CLE_VUE = 'velo.carte.v1';
   const MARGE_VUE = 0.2; // les cols de la zone affichée, élargie de 20 % (spec 0.7, § 1.1)
   const MAX_ETIQUETTES = 15; // noms affichés s'il reste 15 cols ou moins à l'écran (§ 1.3)
-  const RAYON_RATTACHEMENT_M = 300; // parcours ancien rattaché au col le plus proche de son point le plus haut (§ 1.4)
   const BLEU_PARCOURS = '#3a86c8';
   let conteneur: HTMLDivElement;
   let carte: google.maps.Map | null = null;
@@ -51,8 +55,10 @@
 
   let cols = $state<ColBiblio[]>([]);
   let paysConstruits = $state<string[]>([]);
-  let siens = $state<Parcours[]>([]);
-  let faitsParSorties = $state<Set<string>>(new Set());
+  // Parcours de la base rattachés à un col, et cols gravis par le compte (spec 0.8, § 6.1)
+  let siens = $derived(donnees.catalogue.filter((r) => r.colId && !r.masque));
+  let gravis = $derived(colsGravis(donnees.sorties, new Map(donnees.catalogue.filter((r) => r.colId).map((r) => [r.id, r.colId!]))));
+  let faitsParSorties = $derived(new Set(gravis.keys()));
   let faits = $derived(new Set([...faitsParSorties, ...app.marques.faits]));
   let menuOuvert = $state(false);
   let toast = $state<string | null>(null);
@@ -81,25 +87,10 @@
       : null
   );
 
-  /** Col de chaque parcours : celui enregistré, sinon le col le plus proche de son point le plus haut. */
+  /** Parcours prêts de chaque col. */
   let colDesParcours = $derived.by(() => {
-    const m = new Map<string, Parcours[]>();
-    for (const p of siens) {
-      let id = p.colId;
-      if (!id && p.points?.length) {
-        const haut = p.points.reduce((a, b) => (b.alt > a.alt ? b : a));
-        let dMin = RAYON_RATTACHEMENT_M;
-        for (const c of cols) {
-          if (Math.abs(c.lat - haut.lat) > 0.01 || Math.abs(c.lng - haut.lng) > 0.01) continue;
-          const d = distance(c, haut);
-          if (d <= dMin) {
-            dMin = d;
-            id = c.id;
-          }
-        }
-      }
-      if (id) m.set(id, [...(m.get(id) ?? []), p]);
-    }
+    const m = new Map<string, ParcoursResume[]>();
+    for (const r of siens) m.set(r.colId!, [...(m.get(r.colId!) ?? []), r]);
     return m;
   });
   let parcoursDuCol = $derived(col ? (colDesParcours.get(col.id) ?? []) : []);
@@ -200,15 +191,9 @@
   }
 
   async function recharger() {
-    const [idx, parcours, sorties] = await Promise.all([
-      chargerIndex(),
-      listerParcoursLocaux().catch(() => []),
-      listerSorties().catch(() => [])
-    ]);
+    const idx = await chargerIndex();
     cols = idx.cols;
     paysConstruits = idx.pays;
-    siens = parcours;
-    faitsParSorties = colsFaits(MARQUES_VIDES, sorties, parcours);
     majIcones();
     dessinerCols();
   }
@@ -504,6 +489,7 @@
     annulation = new AbortController();
     const signal = annulation.signal;
     generation = { fait: 0, total: 1, debut: Date.now() };
+    const region = regionDe(vs[s.montee].pied); // département du départ (spec 0.8, § 3.2)
     try {
       const completes = (await tracesCompletes(c)) ?? vs.map((v) => v.trace);
       const troncon = (i: number, sens: 'montee' | 'descente'): TronconVersant => ({
@@ -522,9 +508,8 @@
         signal
       );
       const complet: Parcours = { ...p, colId: c.id, aller_retour: false };
-      await ecrireParcoursLocal(complet);
+      await donnees.enregistrerParcours(complet, await region);
       pret = complet;
-      await recharger();
     } catch (e) {
       if (!signal.aborted) erreur = e instanceof Error ? e.message : String(e);
     } finally {
@@ -535,12 +520,39 @@
   function annulerGeneration() {
     annulation?.abort();
   }
-  let restant = $derived.by(() => {
-    if (!generation || generation.fait < 40) return 'calcul du temps restant…';
-    const ecoule = (Date.now() - generation.debut) / 1000;
-    const s = (ecoule / generation.fait) * (generation.total - generation.fait);
-    return s < 60 ? 'moins d’une minute' : `environ ${Math.ceil(s / 60)} min`;
+
+  async function roulerResume(r: ParcoursResume) {
+    erreur = null;
+    const p = await donnees.parcours(r.id);
+    if (!p) {
+      erreur = 'Ce parcours n’est pas encore sur cet appareil : il faut le réseau pour le charger.';
+      return;
+    }
+    rouler(p);
+  }
+
+  // --- Panneau d'accueil (spec 0.8, § 3.1 et § 4) : suggestion du jour, étoiles, boutons
+  let panneauReplie = $state(false);
+  let suggestions = $derived(donnees.catalogue.filter((r) => r.suggestion).sort((a, b) => b.suggestion!.localeCompare(a.suggestion!)));
+  let autreSuggestion = $state<ParcoursResume | null>(null);
+  let suggestion = $derived(autreSuggestion ?? suggestions[0] ?? null);
+  let parcoursSuggestion = $state<Parcours | null>(null);
+  $effect(() => {
+    const id = suggestion?.id;
+    parcoursSuggestion = null;
+    if (id) donnees.parcours(id).then((p) => {
+      if (suggestion?.id === id) parcoursSuggestion = p; // gardé sur l'appareil : prêt même hors connexion
+    });
   });
+  function uneAutre() {
+    const faites = new Set(donnees.sorties.map((s) => s.parcoursId));
+    const anciennes = suggestions.filter((r) => r.id !== suggestion?.id);
+    const neuves = anciennes.filter((r) => !faites.has(r.id));
+    const choix = neuves.length ? neuves : anciennes;
+    if (choix.length) autreSuggestion = choix[Math.floor(Math.random() * choix.length)];
+  }
+  let etoiles = $derived(etoilesSemaine(donnees.sorties));
+  let nbPrets = $derived(donnees.catalogue.filter((r) => !r.masque).length);
 
   function rouler(p: Parcours) {
     if (!sourcePrete) {
@@ -651,14 +663,7 @@
       {#if erreur}<p class="erreur">{erreur}</p>{/if}
 
       {#if generation}
-        <div class="generation">
-          <p><strong>Génération du parcours</strong> · {restant}</p>
-          <div class="barre" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round((generation.fait / generation.total) * 100)}>
-            <span style:width="{(generation.fait / generation.total) * 100}%"></span>
-          </div>
-          <p class="petit">Photos Street View : {generation.fait} / {generation.total}</p>
-          <div class="boutons"><button class="bouton secondaire" onclick={annulerGeneration}>Annuler</button></div>
-        </div>
+        <Generation fait={generation.fait} total={generation.total} debut={generation.debut} onAnnuler={annulerGeneration} />
       {:else if pret}
         <div class="pret">
           <p><strong>{pret.nom}</strong>, {pret.sous_titre}, est prêt : {km(pret.longueur_m)} km, {pret.denivele_positif_m} m de montée.</p>
@@ -709,8 +714,8 @@
             {#each parcoursDuCol as p (p.id)}
               <div class="ligne-choix">
                 <span class="pastille-couleur" style:background={BLEU_PARCOURS}></span>
-                <span class="texte"><strong>{p.sous_titre || p.nom}</strong><small>{km(p.longueur_m)} km · {p.denivele_positif_m} m de montée</small></span>
-                <button class="bouton petit-bouton" onclick={() => rouler(p)}>Rouler</button>
+                <span class="texte"><strong>{p.sous_titre || p.nom}</strong><small>{km(p.longueur_m)} km · {p.denivele_m} m de montée</small></span>
+                <button class="bouton petit-bouton" onclick={() => roulerResume(p)}>Rouler</button>
               </div>
             {/each}
           </div>
@@ -735,6 +740,49 @@
     </section>
   {/if}
 
+  {#if !col}
+    <section class="panneau accueil" class:replie={panneauReplie}>
+      <div class="entete">
+        <h2>{donnees.prenom ? `Bonjour ${donnees.prenom}` : 'Bonjour'}</h2>
+        <div class="semaine">
+          <span>Cette semaine</span>
+          <Etoiles n={etoiles} objectif={app.reglages.objectifSemaine} />
+        </div>
+        <button class="fermer" aria-label={panneauReplie ? 'Déplier' : 'Replier'} onclick={() => (panneauReplie = !panneauReplie)}>{panneauReplie ? '▴' : '▾'}</button>
+      </div>
+      {#if !panneauReplie}
+        {#if erreur}<p class="erreur">{erreur}</p>{/if}
+        {#if donnees.etat === 'non-connecte'}
+          <p class="erreur">Ta connexion a expiré : <button class="lien-fort" onclick={() => location.reload()}>se reconnecter</button></p>
+        {:else if donnees.etat === 'configuration'}
+          <p class="petit">La base en ligne n’est pas encore configurée : les parcours et sorties restent sur cet appareil.</p>
+        {/if}
+        {#if suggestion}
+          <div class="suggestion">
+            <div class="photo-sugg">
+              {#if suggestion.vignette && CLE_GOOGLE}<img src={urlVignette(suggestion.vignette.pano, suggestion.vignette.cap)} alt="" />{/if}
+            </div>
+            <div class="texte-sugg">
+              <span class="etiquette-sugg">{autreSuggestion ? `Suggestion du ${new Date(suggestion.suggestion!).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' })}` : 'Suggestion du jour'}</span>
+              <strong>{suggestion.nom}</strong>
+              <small>{suggestion.sous_titre}</small>
+              <span>{km(suggestion.longueur_m)} km · {suggestion.denivele_m} m de montée{parcoursSuggestion ? ` · environ ${dureeTexte(tempsEstime(parcoursSuggestion, app.reglages, 60))}` : ''}</span>
+              <div class="boutons">
+                <button class="bouton" disabled={!parcoursSuggestion} onclick={() => parcoursSuggestion && rouler(parcoursSuggestion)}>Rouler</button>
+                {#if suggestions.length > 1}<button class="bouton secondaire" onclick={uneAutre}>Une autre</button>{/if}
+              </div>
+            </div>
+          </div>
+        {/if}
+        <div class="boutons trois">
+          <button class="bouton secondaire" onclick={() => onAller('parcours')}>Parcours prêts ({nbPrets})</button>
+          <button class="bouton secondaire" onclick={() => onAller('sorties')}>Mes sorties</button>
+          <button class="bouton secondaire" onclick={() => onAller('cols')}>Mes cols</button>
+        </div>
+      {/if}
+    </section>
+  {/if}
+
   {#if menuOuvert}
     <div class="voile" role="presentation" onclick={fermerMenu}>
       <div class="menu" role="dialog" aria-label="Menu" onclick={(e) => e.stopPropagation()} onkeydown={() => {}} tabindex="-1">
@@ -744,10 +792,11 @@
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
           </button>
         </div>
+        <button onclick={() => aller('parcours')}>Parcours</button>
+        <button onclick={() => aller('sorties')}>Mes sorties</button>
+        <button onclick={() => aller('cols')}>Mes cols</button>
         <button onclick={() => aller('bibliotheque')}>Bibliothèque</button>
-        <button onclick={() => aller('parcours')}>Mes parcours</button>
         <button onclick={() => aller('favoris')}>Favoris</button>
-        <button onclick={() => aller('sorties')}>Performances</button>
         <button onclick={() => aller('balade')} disabled={!CLE_GOOGLE}>Tracer une balade</button>
         <button onclick={() => aller('reglages')}>Réglages</button>
       </div>
@@ -809,10 +858,17 @@
   .lien { background: none; text-decoration: underline; color: var(--doux); font-size: 15px; padding: 10px 0 0; }
   :global(.etiquette-versant) { background: rgba(16, 22, 28, 0.88); padding: 3px 8px; border-radius: 8px; white-space: nowrap; }
   .profil-versant { margin-top: 6px; }
-  .generation { margin-top: 10px; }
-  .generation p { margin: 0 0 8px; font-size: 17px; }
-  .barre { height: 12px; border-radius: 6px; background: #26313b; overflow: hidden; }
-  .barre span { display: block; height: 100%; background: #3a86c8; transition: width 0.4s; }
+  .accueil .entete { align-items: center; }
+  .semaine { display: flex; align-items: center; gap: 10px; font-size: 17px; color: var(--doux); margin-left: auto; }
+  .accueil.replie { padding-top: 10px; padding-bottom: 10px; }
+  .suggestion { display: flex; gap: 16px; margin-top: 12px; background: #18212a; border-radius: 16px; overflow: hidden; }
+  .photo-sugg { width: 38%; min-height: 150px; flex: none; position: relative; background: linear-gradient(160deg, #2f4f63, #1b242d); }
+  .photo-sugg img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .texte-sugg { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px 14px 0; font-size: 17px; }
+  .texte-sugg strong { font-size: 22px; }
+  .texte-sugg small { color: var(--doux); font-size: 15px; }
+  .etiquette-sugg { color: var(--orange); font-weight: 800; font-size: 14px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .trois .bouton { flex: 1; }
   /* Téléphone : la fiche tient sur un tiers de l'écran (spec 0.7, § 2) */
   @media (max-height: 900px) and (max-width: 700px), (max-height: 500px) {
     .panneau { max-height: 36vh; padding: 12px 16px; left: 8px; right: 8px; bottom: 8px; }

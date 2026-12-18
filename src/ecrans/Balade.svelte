@@ -1,13 +1,18 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { chercherLieu, insererEtape, nomDuLieu, type Lieu } from '../lib/recherche';
-  import { altitudesDe, calculerTrace, preparerParcours } from '../lib/preparation';
+  import { chercherLieu, insererEtape, nomDuLieu, regionDe, type Lieu } from '../lib/recherche';
+  import { altitudesDe, calculerTrace, preparerParcours, trousDeCouverture } from '../lib/preparation';
   import { reechantillonner, type LatLng } from '../lib/geo';
-  import { ecrireParcoursLocal } from '../lib/stockage';
-  import { CLE_GOOGLE, chargerGoogleMaps } from '../lib/appareil';
+  import { CLE_GOOGLE, chargerGoogleMaps, pleinEcran } from '../lib/appareil';
+  import { COULEURS_ROUTES, NOMS_ROUTES, typesDeRoutes, type TypeRoute, type TypesDeRoutes } from '../lib/typesRoutes';
+  import type { Parcours } from '../lib/parcours';
+  import { tempsEstime, dureeTexte } from '../lib/sorties';
+  import { app } from '../etat.svelte';
+  import { donnees } from '../donnees.svelte';
   import Profil from '../composants/Profil.svelte';
+  import Generation from '../composants/Generation.svelte';
 
-  let { onRetour }: { onRetour: () => void } = $props();
+  let { onRetour, onRouler }: { onRetour: () => void; onRouler: (p: Parcours) => void } = $props();
 
   const LONGUEUR_MAX_M = 80_000;
   const PASSAGES_MAX = 12; // départ, arrivée et 10 étapes
@@ -15,7 +20,18 @@
   let conteneur: HTMLDivElement;
   let carte: google.maps.Map | null = null;
   let marqueurs: google.maps.Marker[] = [];
-  let ligne: google.maps.Polyline | null = null;
+  let lignes: google.maps.Polyline[] = [];
+  let couverture: google.maps.StreetViewCoverageLayer | null = null;
+  let couvertureVisible = $state(true);
+  let routes = $state<TypesDeRoutes | null>(null);
+  let routesEnCours = $state(false);
+
+  // Génération et résultat (spec 0.8, § 7.2)
+  let idBalade = $state<string | null>(null); // gardé quand on modifie puis relance : la balade est remplacée
+  let generation = $state<{ fait: number; total: number; debut: number; etape: string } | null>(null);
+  let annulation: AbortController | null = null;
+  let resultat = $state<Parcours | null>(null);
+  let sansPhotoM = $state(0);
 
   let passages = $state<LatLng[]>([]);
   let trace = $state<LatLng[]>([]);
@@ -45,16 +61,60 @@
         clickableIcons: false
       });
       carte.addListener('click', (e: google.maps.MapMouseEvent) => {
-        if (e.latLng) ajouter({ lat: e.latLng.lat(), lng: e.latLng.lng() });
+        if (e.latLng && !resultat && !generation) ajouter({ lat: e.latLng.lat(), lng: e.latLng.lng() });
       });
+      // Routes photographiées en bleu, affichées dès l'ouverture (spec 0.8, § 7.1)
+      couverture = new google.maps.StreetViewCoverageLayer();
+      couverture.setMap(carte);
     } catch (e) {
       erreur = e instanceof Error ? e.message : String(e);
     }
   });
   onDestroy(() => {
+    annulation?.abort();
     marqueurs.forEach((m) => m.setMap(null));
-    ligne?.setMap(null);
+    effacerLignes();
+    couverture?.setMap(null);
   });
+
+  function basculerCouverture() {
+    couvertureVisible = !couvertureVisible;
+    couverture?.setMap(couvertureVisible ? carte : null);
+  }
+
+  function effacerLignes() {
+    lignes.forEach((l) => l.setMap(null));
+    lignes = [];
+  }
+  function tracer(path: LatLng[], couleur: string, epaisseur: number, z = 1, pointille = false) {
+    lignes.push(
+      new google.maps.Polyline({
+        path,
+        map: carte,
+        strokeColor: couleur,
+        strokeWeight: epaisseur,
+        strokeOpacity: pointille ? 0 : 1,
+        zIndex: z,
+        clickable: false,
+        icons: pointille ? [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: 1, strokeColor: couleur, scale: epaisseur / 1.4 }, offset: '0', repeat: '12px' }] : undefined
+      })
+    );
+  }
+  /** Le tracé, coloré par type de route si OpenStreetMap a répondu, sinon d'une seule couleur. */
+  function dessinerTrace() {
+    effacerLignes();
+    if (!trace.length) return;
+    if (routes) {
+      for (const t of routes.troncons) tracer(t.points, COULEURS_ROUTES[t.type], 6, 2, t.type === 'chemin');
+    } else tracer(trace, '#e8912d', 5, 2);
+    if (resultat) {
+      const pts = resultat.points;
+      for (const tr of trousDeCouverture(resultat)) {
+        tracer(pts.filter((p) => p.d >= tr.de && p.d <= tr.a), '#d0473f', 9, 3);
+      }
+    }
+  }
+  const ordreRoutes: TypeRoute[] = ['petite', 'grande', 'chemin'];
 
   function ajouter(p: LatLng) {
     if (attente) return;
@@ -74,6 +134,7 @@
 
   function effacer() {
     passages = [];
+    idBalade = null;
     nomModifie = false;
     nom = '';
     majCarte();
@@ -104,8 +165,8 @@
       m.addListener('click', () => enlever(i));
       return m;
     });
-    ligne?.setMap(null);
-    ligne = null;
+    effacerLignes();
+    routes = null;
     trace = [];
     profil = [];
     denivele = null;
@@ -118,7 +179,18 @@
       const t = await calculerTrace(passages, 'velo');
       if (n !== calcul) return;
       trace = t;
-      ligne = new google.maps.Polyline({ path: t, map: carte, strokeColor: '#e8912d', strokeWeight: 5 });
+      dessinerTrace();
+      // Types de routes, sans bloquer le reste (spec 0.8, § 7.1)
+      routesEnCours = true;
+      typesDeRoutes(t)
+        .then((r) => {
+          if (n !== calcul) return;
+          routes = r;
+          dessinerTrace();
+        })
+        .finally(() => {
+          if (n === calcul) routesEnCours = false;
+        });
       const ech = reechantillonner(t, 400);
       longueur = ech[ech.length - 1]?.d ?? 0;
       if (longueur > LONGUEUR_MAX_M) erreur = `La balade fait ${km(longueur)} km : 80 km au plus.`;
@@ -157,26 +229,48 @@
 
   async function preparer() {
     erreur = null;
-    attente = 'Préparation…';
+    idBalade ??= `balade-${Date.now()}`;
+    annulation = new AbortController();
+    const signal = annulation.signal;
+    generation = { fait: 0, total: 1, debut: Date.now(), etape: 'Itinéraire' };
+    const pas = $state.snapshot(passages);
+    const region = regionDe(pas[0]);
     try {
       const p = await preparerParcours(
-        {
-          id: `balade-${Date.now()}`,
-          nom: nom.trim() || 'Ma balade',
-          type: 'balade',
-          passages: $state.snapshot(passages)
-        },
+        { id: idBalade, nom: nom.trim() || 'Ma balade', type: 'balade', passages: pas },
         CLE_GOOGLE,
         (etape, fait, total) => {
-          attente = total > 1 ? `${etape} : ${Math.round((fait / total) * 100)} %` : `${etape}…`;
-        }
+          if (generation) generation = { ...generation, fait, total, etape };
+        },
+        signal
       );
-      await ecrireParcoursLocal(p);
-      onRetour();
+      await donnees.enregistrerParcours(p, await region);
+      resultat = p;
+      sansPhotoM = trousDeCouverture(p).reduce((s, t) => s + (t.a - t.de), 0);
+      marqueurs.forEach((m) => m.setMap(null));
+      dessinerTrace();
     } catch (e) {
-      erreur = e instanceof Error ? e.message : String(e);
-      attente = null;
+      if (!signal.aborted) erreur = e instanceof Error ? e.message : String(e);
+    } finally {
+      generation = null;
+      annulation = null;
     }
+  }
+
+  /** Modifier le tracé : retour à l'édition, la balade sera remplacée (même identifiant). */
+  function modifier() {
+    resultat = null;
+    majCarte();
+  }
+
+  function rouler() {
+    if (!resultat) return;
+    if (!app.reglages.simulation && app.etatCapteur !== 'connecte') {
+      erreur = 'Connecte d’abord le capteur (sur la carte), ou active le mode simulation dans les réglages.';
+      return;
+    }
+    pleinEcran();
+    onRouler(resultat);
   }
 
   let consigne = $derived(
@@ -192,7 +286,7 @@
   <div class="carte" bind:this={conteneur}></div>
 
   <div class="haut">
-    <button class="bouton secondaire" onclick={onRetour} disabled={!!attente && attente.startsWith('Prépar')}>Retour</button>
+    <button class="bouton secondaire" onclick={onRetour} disabled={!!generation}>Retour</button>
     <form class="recherche" onsubmit={(e) => { e.preventDefault(); chercher(); }}>
       <input bind:value={texte} placeholder="Centrer sur une ville : Menton, Annecy…" aria-label="Ville" autocomplete="off" />
       <button class="bouton" type="submit" disabled={!texte.trim()}>Chercher</button>
@@ -208,23 +302,50 @@
     {/if}
   </div>
 
+  <button class="couverture" class:actif={couvertureVisible} onclick={basculerCouverture}>Routes avec photos</button>
+
   <div class="panneau">
-    <p class="consigne">{consigne}</p>
-    {#if erreur}<p class="erreur">{erreur}</p>{/if}
-    {#if attente}<p class="attente">{attente}</p>{/if}
-    {#if trace.length}
-      <p class="chiffres">{km(longueur)} km{denivele !== null ? ` · ${denivele} m de montée` : ''}</p>
-      {#if profil.length}<Profil points={profil} hauteur={70} />{/if}
-      <label>
-        Nom du parcours
-        <input bind:value={nom} oninput={() => (nomModifie = true)} maxlength="60" />
-      </label>
+    {#if generation}
+      <Generation fait={generation.fait} total={generation.total} debut={generation.debut} etape={generation.etape} onAnnuler={() => annulation?.abort()} />
+    {:else if resultat}
+      <p class="consigne">{resultat.nom}</p>
+      <p class="chiffres">
+        {km(resultat.longueur_m)} km · {resultat.denivele_positif_m} m de montée · environ {dureeTexte(tempsEstime(resultat, app.reglages, 60))}
+      </p>
+      {#if sansPhotoM >= 100}<p class="sans-photo">{km(sansPhotoM)} km sans photo (en rouge)</p>{:else}<p class="petit">Des photos sur tout le parcours.</p>{/if}
+      {#if erreur}<p class="erreur">{erreur}</p>{/if}
       <div class="boutons">
-        <button class="bouton secondaire" onclick={effacer} disabled={!!attente}>Effacer</button>
-        <button class="bouton" onclick={preparer} disabled={!!attente || longueur > LONGUEUR_MAX_M}>Préparer</button>
+        <button class="bouton secondaire" onclick={onRetour}>Retour</button>
+        <button class="bouton secondaire" onclick={modifier}>Modifier le tracé</button>
+        <button class="bouton" onclick={rouler}>Rouler</button>
       </div>
-    {:else if passages.length}
-      <div class="boutons"><button class="bouton secondaire" onclick={effacer}>Effacer</button></div>
+    {:else}
+      <p class="consigne">{consigne}</p>
+      {#if erreur}<p class="erreur">{erreur}</p>{/if}
+      {#if attente}<p class="attente">{attente}</p>{/if}
+      {#if trace.length}
+        <p class="chiffres">{km(longueur)} km{denivele !== null ? ` · ${denivele} m de montée` : ''}</p>
+        {#if routes}
+          <div class="legende">
+            {#each ordreRoutes.filter((t) => routes!.metres[t] >= 50) as t (t)}
+              <span><i class="trait" class:pointille={t === 'chemin'} style:--c={COULEURS_ROUTES[t]}></i>{km(routes.metres[t])} km de {NOMS_ROUTES[t]}</span>
+            {/each}
+          </div>
+        {:else if routesEnCours}
+          <p class="petit">Types de routes…</p>
+        {/if}
+        {#if profil.length}<Profil points={profil} hauteur={70} />{/if}
+        <label>
+          Nom du parcours
+          <input bind:value={nom} oninput={() => (nomModifie = true)} maxlength="60" />
+        </label>
+        <div class="boutons">
+          <button class="bouton secondaire" onclick={effacer} disabled={!!attente}>Effacer</button>
+          <button class="bouton" onclick={preparer} disabled={!!attente || longueur > LONGUEUR_MAX_M}>{idBalade ? 'Relancer la génération' : 'Générer'}</button>
+        </div>
+      {:else if passages.length}
+        <div class="boutons"><button class="bouton secondaire" onclick={effacer}>Effacer</button></div>
+      {/if}
     {/if}
   </div>
 </main>
@@ -248,5 +369,16 @@
   .erreur { color: #ffb3ad; margin: 0; font-size: 17px; }
   .attente { color: #7db8ea; margin: 0; font-size: 17px; }
   label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; color: var(--doux); }
-  .boutons { display: flex; gap: 10px; justify-content: flex-end; }
+  .boutons { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
+  .petit { color: var(--doux); margin: 0; font-size: 15px; }
+  .sans-photo { color: #ff8a80; margin: 0; font-size: 17px; font-weight: 700; }
+  .legende { display: flex; flex-direction: column; gap: 4px; font-size: 16px; }
+  .legende span { display: flex; align-items: center; gap: 8px; }
+  .trait { display: inline-block; width: 28px; height: 6px; border-radius: 3px; background: var(--c); }
+  .trait.pointille { background: repeating-linear-gradient(90deg, var(--c) 0 6px, transparent 6px 10px); }
+  .couverture {
+    position: absolute; left: 16px; bottom: 16px; z-index: 2; background: rgba(16, 22, 28, 0.92); border-radius: 14px;
+    padding: 12px 16px; font-size: 17px; border: 2px solid transparent;
+  }
+  .couverture.actif { border-color: #3a86c8; color: #9cc9f0; }
 </style>

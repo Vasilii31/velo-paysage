@@ -2,15 +2,8 @@
   import { REGLAGES_DEFAUT, type Reglages } from '../lib/reglages';
   import { pourcentParNiveau } from '../lib/effort';
   import { app } from '../etat.svelte';
-  import { construireSauvegarde, lireSauvegarde, nomFichier } from '../lib/sauvegarde';
-  import {
-    ecrireParcoursPlusieurs,
-    ecrireSorties,
-    listerParcoursLocaux,
-    listerSorties,
-    supprimerSortiesFictives,
-    supprimerToutesLesSorties
-  } from '../lib/stockage';
+  import { ecrireSorties, listerParcoursLocaux, supprimerSortiesFictives } from '../lib/stockage';
+  import { donnees } from '../donnees.svelte';
   import { genererFictives } from '../lib/sorties';
 
   let { onRetour, onCalibrer }: { onRetour: () => void; onCalibrer: () => void } = $props();
@@ -26,63 +19,22 @@
     { cle: 'dureeFondu', nom: 'Durée du fondu', aide: 'Passage en douceur d’une photo à la suivante', pas: 0.1, unite: ' s' }
   ];
 
-  // --- Mes données
+  // --- Compte (spec 0.8, § 2.2)
   let messageDonnees = $state<string | null>(null);
-  let confirmerSuppression = $state<number | null>(null);
-  let fichier: HTMLInputElement;
-
-  async function sauvegarder() {
-    const s = construireSauvegarde(
-      $state.snapshot(app.reglages),
-      await listerParcoursLocaux(),
-      await listerSorties(),
-      $state.snapshot(app.marques)
-    );
-    const url = URL.createObjectURL(new Blob([JSON.stringify(s)], { type: 'application/json' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = nomFichier();
-    a.click();
-    URL.revokeObjectURL(url);
-    messageDonnees = `Sauvegarde téléchargée : ${s.sorties.length} sortie(s), ${s.parcours.length} parcours.`;
-  }
-
-  async function restaurer(ev: Event) {
-    const f = (ev.currentTarget as HTMLInputElement).files?.[0];
-    if (!f) return;
-    try {
-      const s = lireSauvegarde(await f.text());
-      await ecrireParcoursPlusieurs(s.parcours);
-      await ecrireSorties(s.sorties);
-      app.majReglages(s.reglages);
-      app.majMarques({
-        favoris: [...new Set([...app.marques.favoris, ...s.cols.favoris])],
-        faits: [...new Set([...app.marques.faits, ...s.cols.faits])]
-      });
-      messageDonnees = `Sauvegarde restaurée : ${s.sorties.length} sortie(s), ${s.parcours.length} parcours et les réglages.`;
-    } catch (e) {
-      messageDonnees = e instanceof Error ? e.message : String(e);
-    } finally {
-      fichier.value = '';
-    }
-  }
-
-  async function demanderSuppression() {
-    confirmerSuppression = (await listerSorties()).length;
-  }
-  async function supprimerPerfs() {
-    await supprimerToutesLesSorties();
-    messageDonnees = 'Toutes les performances ont été supprimées.';
-    confirmerSuppression = null;
+  let prenom = $state(donnees.prenom);
+  function changerPrenom() {
+    if (prenom.trim() && prenom.trim() !== donnees.prenom) donnees.changerPrenom(prenom.trim());
   }
 
   async function creerFictives() {
     const s = genererFictives(await listerParcoursLocaux(), $state.snapshot(app.reglages));
     await ecrireSorties(s);
+    await donnees.relireSorties();
     messageDonnees = s.length ? `${s.length} performances fictives créées.` : 'Aucun parcours préparé : rien à créer.';
   }
   async function effacerFictives() {
     const n = await supprimerSortiesFictives();
+    await donnees.relireSorties();
     messageDonnees = n ? `${n} performances fictives supprimées. Les vraies sont intactes.` : 'Aucune performance fictive.';
   }
 
@@ -103,6 +55,30 @@
     <button class="bouton" onclick={onRetour}>Terminé</button>
   </header>
 
+  <h2>Mon compte</h2>
+  <div class="ligne">
+    <div class="texte">
+      <strong>Prénom</strong>
+      <small>{donnees.compte?.email ?? 'Compte en cours de chargement'}{donnees.etat === 'hors-ligne' ? ' · hors connexion' : ''}{donnees.enAttente ? ` · ${donnees.enAttente} envoi(s) en attente` : ''}</small>
+    </div>
+    <input class="prenom" bind:value={prenom} maxlength="40" onchange={changerPrenom} onblur={changerPrenom} />
+  </div>
+  <div class="ligne">
+    <div class="texte"><strong>Objectif de la semaine</strong><small>Séances d’au moins 15 minutes, du lundi au dimanche</small></div>
+    <div class="commande">
+      <button class="rond" aria-label="Moins" onclick={() => app.majReglages({ ...app.reglages, objectifSemaine: app.reglages.objectifSemaine - 1 })}>−</button>
+      <span class="valeur">{app.reglages.objectifSemaine}</span>
+      <button class="rond" aria-label="Plus" onclick={() => app.majReglages({ ...app.reglages, objectifSemaine: app.reglages.objectifSemaine + 1 })}>+</button>
+    </div>
+  </div>
+  <div class="ligne">
+    <div class="texte"><strong>Échauffement</strong><small>5 minutes au niveau 3 avant le départ</small></div>
+    <button class="bouton" class:secondaire={!app.reglages.echauffement} onclick={() => app.majReglages({ ...app.reglages, echauffement: !app.reglages.echauffement })}>
+      {app.reglages.echauffement ? 'Activé' : 'Coupé'}
+    </button>
+  </div>
+
+  <h2>Le vélo et la séance</h2>
   <div class="ligne calibrage">
     <div class="texte">
       <strong>Calibrage de l'effort</strong>
@@ -168,7 +144,7 @@
     <div class="ligne">
       <div class="texte">
         <strong>Performances fictives</strong>
-        <small>6 sorties inventées par parcours, pour voir l'affichage. Marquées « fictive », jamais sauvegardées.</small>
+        <small>6 sorties inventées par parcours, pour voir l'affichage. Marquées « fictive », gardées sur cet appareil seulement.</small>
       </div>
       <div class="donnees">
         <button class="bouton secondaire" onclick={creerFictives}>Générer</button>
@@ -177,23 +153,6 @@
     </div>
   {/if}
 
-  <h2>Mes données</h2>
-  <p class="aide">Tes sorties et tes parcours sont gardés sur cet appareil. Une sauvegarde permet de les retrouver sur une autre tablette.</p>
-  <div class="donnees">
-    <button class="bouton" onclick={sauvegarder}>Sauvegarder mes données</button>
-    <button class="bouton secondaire" onclick={() => fichier.click()}>Restaurer une sauvegarde</button>
-    <input type="file" accept="application/json,.json" bind:this={fichier} onchange={restaurer} hidden />
-    {#if confirmerSuppression === null}
-      <button class="bouton secondaire" onclick={demanderSuppression}>Supprimer toutes les performances</button>
-    {:else if confirmerSuppression === 0}
-      <span class="aide">Aucune performance à supprimer.</span>
-      <button class="bouton secondaire" onclick={() => (confirmerSuppression = null)}>OK</button>
-    {:else}
-      <span class="alerte">Supprimer les {confirmerSuppression} sorties ? Cette action est définitive.</span>
-      <button class="bouton danger" onclick={supprimerPerfs}>Oui, supprimer</button>
-      <button class="bouton secondaire" onclick={() => (confirmerSuppression = null)}>Annuler</button>
-    {/if}
-  </div>
   {#if messageDonnees}<p class="aide">{messageDonnees}</p>{/if}
 
   <p>
@@ -225,8 +184,7 @@
   h2 { font-size: 24px; margin: 26px 0 4px; }
   .aide { color: var(--doux); font-size: 16px; }
   .donnees { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
-  .alerte { color: #ffb3ad; font-size: 17px; }
-  .danger { background: var(--rouge); }
   .calibrage { background: var(--carte); border-radius: 16px; padding: 16px 18px; border-bottom: none; margin-bottom: 8px; }
   .valeur { min-width: 110px; text-align: center; font-size: 28px; font-weight: 700; }
+  .prenom { font: inherit; font-size: 20px; padding: 10px 12px; border-radius: 10px; border: 1px solid #3a4a58; background: #10161c; color: var(--texte); width: 200px; }
 </style>

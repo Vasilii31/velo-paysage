@@ -3,6 +3,7 @@
 import { chargerReglages, sauverReglages, type Reglages } from './lib/reglages';
 import { basculerFait, basculerFavori, chargerMarques, sauverMarques, type MarquesCols } from './lib/cols';
 import { SourceBluetooth, SourceSimulee, type EtatSource, type SourceCadence } from './lib/cadence';
+import { donnees } from './donnees.svelte';
 
 class EtatApp {
   reglages = $state<Reglages>(chargerReglages());
@@ -24,6 +25,16 @@ class EtatApp {
 
   majReglages(r: Reglages): void {
     this.reglages = sauverReglages(r);
+    donnees.envoyerReglages(reglagesDuCompte(this.reglages));
+  }
+
+  /** Réglages lus en base (spec 0.8, § 2.2) : ceux du compte remplacent ceux de l'appareil, sauf la simulation. */
+  recevoirReglages(r: Record<string, unknown> | null): void {
+    if (!r) {
+      donnees.envoyerReglages(reglagesDuCompte(this.reglages)); // compte neuf : il prend ceux de l'appareil
+      return;
+    }
+    this.reglages = sauverReglages({ ...this.reglages, ...(r as Partial<Reglages>), simulation: this.reglages.simulation });
   }
 
   /** Source utilisée pour la séance : simulation si activée, sinon le capteur. */
@@ -59,4 +70,11 @@ class EtatApp {
   }
 }
 
+/** Ce qui suit le compte d'un appareil à l'autre : tout sauf le mode simulation. */
+function reglagesDuCompte(r: Reglages): Record<string, unknown> {
+  const { simulation: _s, ...reste } = r;
+  return reste;
+}
+
 export const app = new EtatApp();
+donnees.onReglages = (r) => app.recevoirReglages(r);

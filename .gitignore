@@ -3,3 +3,5 @@ dist
 .env
 .env.local
 outils/bibliotheque/cache
+.wrangler
+.dev.vars
