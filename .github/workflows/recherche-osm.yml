@@ -1,0 +1,20 @@
+# Recherche ponctuelle dans OpenStreetMap (Retours 0.8, R1 : balades du classement Explore 2026).
+name: Recherche OpenStreetMap
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chercher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 outils/balades/chercher_osm.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resultat-osm
+          path: resultat-osm.json
