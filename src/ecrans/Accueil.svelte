@@ -886,7 +886,8 @@
     .profil-versant :global(svg) { height: 34px !important; }
   }
   .voile { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 10; }
-  .menu { position: absolute; top: 0; left: 0; bottom: 0; width: min(340px, 80vw); background: var(--carte); padding: 24px 18px; display: flex; flex-direction: column; gap: 6px; }
+  .menu { position: absolute; top: 0; left: 0; bottom: 0; width: min(340px, 80vw); background: var(--carte); padding: 24px 18px; display: flex; flex-direction: column; gap: 6px;
+    overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; box-sizing: border-box; }
   .menu h2 { margin: 0; font-size: 26px; }
   .tete-menu { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
   .menu .fermer-menu { width: 52px; height: 52px; padding: 0; display: flex; align-items: center; justify-content: center; background: #18212a; }
@@ -896,4 +897,12 @@
   .menu button { text-align: left; background: none; font-size: 22px; padding: 14px 10px; border-radius: 12px; }
   .menu button:hover { background: #18212a; }
   .menu button:disabled { opacity: 0.4; }
+  /* Téléphone en paysage : entrées resserrées pour tenir sans défiler (Retours 0.8, R2) */
+  @media (max-height: 500px) {
+    .menu { padding: 10px 14px; gap: 2px; }
+    .menu h2 { font-size: 20px; }
+    .tete-menu { margin-bottom: 4px; }
+    .menu .fermer-menu { width: 40px; height: 40px; }
+    .menu button { font-size: 18px; padding: 8px 10px; }
+  }
 </style>
